@@ -5,7 +5,7 @@
  */
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { sendJson, badRequest, methodNotAllowed, serverError, readBody } from './_lib/http.js';
-import { scoreGuess } from './_lib/codegen.js';
+import { isValidGuess, scoreGuess } from './_lib/codegen.js';
 import { getSecretCode } from './_lib/kv.js';
 import type { ValidateGuessRequest } from '../src/types/game.js';
 
@@ -23,20 +23,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const stored = await getSecretCode(roomCode, round, playerId);
     if (!stored) return badRequest(res, 'No active code for this player/round');
 
-    if (guess.length !== stored.digits.length) {
-      return badRequest(
-        res,
-        `Guess length ${guess.length} does not match code length ${stored.digits.length}`,
-      );
-    }
-    if (guess.some((d) => typeof d !== 'number' || d < 0 || d > 9)) {
+    if (!isValidGuess(guess)) {
       return badRequest(res, 'Guess digits must be integers 0-9');
+    }
+    if (guess.length !== stored.digits.length) {
+      // 409 + the real length lets the client resync instead of getting stuck
+      // when a booster resized the code while this guess was being typed.
+      return sendJson(res, 409, {
+        ok: false,
+        error: `Your code is now ${stored.digits.length} digits long.`,
+        codeLength: stored.digits.length,
+      });
     }
 
     // lockCorrect is read from the stored code (server-authoritative), not
     // the client, so players can't request position info the host disabled.
     const lockCorrect = stored.lockCorrect !== false;
-    const result = scoreGuess(stored.digits, guess, lockedPositions ?? [], lockCorrect);
+    const priorLocked = Array.isArray(lockedPositions)
+      ? lockedPositions.filter((p) => Number.isInteger(p) && p >= 0 && p < stored.digits.length)
+      : [];
+    const result = scoreGuess(stored.digits, guess, priorLocked, lockCorrect);
     result.attemptNumber = attemptNumber ?? 0;
 
     sendJson(res, 200, { ok: true, result });

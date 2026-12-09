@@ -21,7 +21,12 @@ export function serverError(res: VercelResponse, msg: string): void {
 /** Parse + validate JSON body is an object. */
 export function readBody<T = Record<string, unknown>>(req: VercelRequest): T {
   if (typeof req.body === 'string') {
-    return JSON.parse(req.body) as T;
+    try {
+      return JSON.parse(req.body) as T;
+    } catch {
+      // Malformed JSON → treat as empty so handlers answer 400, not 500.
+      return {} as T;
+    }
   }
   return (req.body ?? {}) as T;
 }

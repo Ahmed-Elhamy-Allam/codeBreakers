@@ -113,16 +113,21 @@ export async function getSecretCode(
   return raw;
 }
 
-/** Mutate the stored code length in place (Difficulty Up / Mercy boosters). */
+/**
+ * Mutate the stored code length in place (Difficulty Up / Mercy boosters).
+ * Returns the updated code plus the code it replaced, so callers can tell
+ * the client which positions changed.
+ */
 export async function resizeSecretCode(
   roomCode: string,
   round: number,
   playerId: string,
   newLength: number,
   generator: (len: number, hardMode: boolean, existing: number[]) => number[],
-): Promise<StoredCode | null> {
+): Promise<{ updated: StoredCode; previous: StoredCode } | null> {
   const existing = await getSecretCode(roomCode, round, playerId);
   if (!existing) return null;
+  if (existing.digits.length === newLength) return { updated: existing, previous: existing };
   const digits = generator(newLength, existing.hardMode, existing.digits);
   const updated: StoredCode = {
     digits,
@@ -130,5 +135,5 @@ export async function resizeSecretCode(
     lockCorrect: existing.lockCorrect,
   };
   await storeSecretCode(roomCode, round, playerId, updated);
-  return updated;
+  return { updated, previous: existing };
 }

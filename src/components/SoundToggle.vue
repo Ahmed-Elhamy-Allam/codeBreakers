@@ -13,13 +13,12 @@ function toggle(): void {
 
 <template>
   <button
-    class="panel flex items-center gap-2 px-3 py-2 text-sm transition hover:border-neon-cyan"
+    class="btn-ghost btn-sm"
     :title="muted ? 'Unmute' : 'Mute'"
+    :aria-label="muted ? 'Unmute sound' : 'Mute sound'"
+    :aria-pressed="muted"
     @click="toggle"
   >
-    <span class="text-lg">{{ muted ? '🔇' : '🔊' }}</span>
-    <span class="hidden sm:inline" :class="muted ? 'text-gray-500' : 'neon-text-cyan'">
-      {{ muted ? 'MUTED' : 'SOUND' }}
-    </span>
+    <span class="text-base">{{ muted ? '🔇' : '🔊' }}</span>
   </button>
 </template>

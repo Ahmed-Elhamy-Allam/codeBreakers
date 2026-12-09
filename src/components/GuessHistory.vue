@@ -3,95 +3,69 @@ import { useGameStore } from '@/stores/gameStore';
 import type { GuessResult, SlotFeedback } from '@/types/game';
 
 defineProps<{ history: GuessResult[] }>();
-
 const store = useGameStore();
 
-const slotClass: Record<SlotFeedback, string> = {
-  correct: 'border-neon-green bg-neon-green/20 text-neon-green shadow-neon-green',
-  present: 'border-neon-yellow bg-neon-yellow/10 text-neon-yellow',
-  absent: 'border-cyber-border bg-cyber-bg text-gray-500',
+const tileClass: Record<SlotFeedback, string> = {
+  correct: 'tile-correct',
+  present: 'tile-present',
+  absent: 'tile-absent',
 };
-
-// In count-only mode, slots carry NO per-position meaning — show a neutral chip.
-const neutralSlot = 'border-cyber-border bg-cyber-panel text-cyan-300';
-
-function pad(n: number): string {
-  return n.toString().padStart(2, '0');
-}
 </script>
 
 <template>
-  <div class="panel p-0">
-    <!-- Header -->
-    <div class="flex items-center justify-between border-b border-cyber-border px-4 py-3">
-      <p class="flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-gray-200">
-        Guess history
-        <span class="rounded bg-cyber-bg px-2 py-0.5 text-xs text-cyan-500">{{ history.length }}</span>
+  <div class="card p-0">
+    <div class="flex items-center justify-between border-b-2 border-ink-700 px-5 py-3">
+      <p class="flex items-center gap-2 font-display text-lg">
+        📜 Your guesses
+        <span class="rounded-full bg-ink-950 px-2.5 py-0.5 text-sm text-arcade-yellow">{{ history.length }}</span>
       </p>
-      <span class="text-[10px] uppercase tracking-widest text-cyan-700">Only visible to you</span>
+      <span class="hidden text-xs font-semibold uppercase tracking-wider text-ink-400 sm:inline">only you see this</span>
     </div>
 
-    <!-- Legend -->
-    <div class="flex flex-wrap items-center gap-4 border-b border-cyber-border px-4 py-2 text-xs">
+    <div class="flex flex-wrap items-center gap-2 border-b-2 border-ink-700 px-5 py-2 text-xs font-semibold">
       <template v-if="store.config.lockCorrect">
-        <span class="flex items-center gap-1.5 text-gray-300">
-          <i class="h-2.5 w-2.5 rounded-full bg-neon-green shadow-neon-green"></i>
-          Right digit, right place
-        </span>
-        <span class="flex items-center gap-1.5 text-gray-300">
-          <i class="h-2.5 w-2.5 rounded-full bg-neon-yellow"></i>
-          Right digit, wrong place
-        </span>
+        <span class="chip"><i class="h-2.5 w-2.5 rounded-full bg-arcade-green"></i> right spot</span>
+        <span class="chip"><i class="h-2.5 w-2.5 rounded-full bg-arcade-gold"></i> wrong spot</span>
+        <span class="chip"><i class="h-2.5 w-2.5 rounded-full bg-ink-600"></i> not in code</span>
       </template>
-      <span v-else class="text-cyan-700">
-        Counts only — positions are hidden, so think carefully.
-      </span>
+      <span v-else class="text-ink-300">🧠 Counts only — positions stay secret. Think hard!</span>
     </div>
 
-    <!-- Rows -->
-    <div class="max-h-[320px] overflow-y-auto px-2 py-2">
+    <div class="max-h-[340px] overflow-y-auto p-3">
       <TransitionGroup name="row" tag="ul" class="flex flex-col-reverse gap-2">
         <li
           v-for="(g, idx) in history"
-          :key="idx"
-          class="flex flex-wrap items-center gap-3 rounded-lg px-2 py-2 even:bg-cyber-bg/30"
+          :key="g.attemptNumber + '-' + idx"
+          class="flex flex-wrap items-center gap-3 rounded-2xl bg-ink-900/60 px-3 py-2"
         >
-          <span class="font-mono text-xs text-cyan-700">{{ pad(g.attemptNumber) }}</span>
-
-          <!-- Digits -->
-          <div class="flex gap-1.5">
+          <span class="w-7 font-display text-ink-400">#{{ g.attemptNumber }}</span>
+          <div class="flex gap-1.5" style="perspective: 400px">
             <span
               v-for="(d, i) in g.guess"
               :key="i"
-              class="flex h-9 w-9 items-center justify-center rounded-md border font-display text-lg font-bold"
-              :class="store.config.lockCorrect ? slotClass[g.feedback[i]] : neutralSlot"
+              class="tile h-10 w-9 animate-flipIn text-xl"
+              :class="store.config.lockCorrect || g.solved ? tileClass[g.feedback[i]] : 'tile-idle'"
+              :style="{ animationDelay: i * 70 + 'ms' }"
             >
               {{ d }}
             </span>
           </div>
-
-          <!-- Descriptive clues -->
-          <div class="ml-auto flex items-center gap-3 text-xs">
-            <span class="flex items-center gap-1.5">
-              <i class="h-2 w-2 rounded-full bg-neon-green"></i>
-              <span class="neon-text-green font-bold">{{ g.correctCount }}</span>
-              <span class="text-cyan-600">right place</span>
+          <div class="ml-auto flex items-center gap-2 text-sm font-bold">
+            <span class="flex items-center gap-1 rounded-lg bg-arcade-green/20 px-2 py-1 text-arcade-lime" :title="`${g.correctCount} right digit, right spot`">
+              🎯 {{ g.correctCount }}
             </span>
-            <span class="flex items-center gap-1.5">
-              <i class="h-2 w-2 rounded-full bg-neon-yellow"></i>
-              <span class="font-bold text-neon-yellow">{{ g.presentCount }}</span>
-              <span class="text-cyan-600">wrong place</span>
+            <span class="flex items-center gap-1 rounded-lg bg-arcade-gold/20 px-2 py-1 text-arcade-yellow" :title="`${g.presentCount} right digit, wrong spot`">
+              🔄 {{ g.presentCount }}
             </span>
-            <span v-if="g.solved" class="neon-text-green" title="solved">✓✓</span>
+            <span v-if="g.solved" class="text-xl">🏆</span>
           </div>
         </li>
       </TransitionGroup>
 
-      <!-- Empty state -->
-      <div v-if="history.length === 0" class="flex flex-col items-center gap-2 py-8 text-center">
-        <span class="text-3xl opacity-60">🔒</span>
-        <p class="text-sm text-cyan-500">A blank slate. A hidden code.</p>
-        <p class="text-xs text-cyan-800">Your guesses and clues will appear here.</p>
+      <div v-if="history.length === 0" class="flex flex-col items-center gap-1 py-8 text-center">
+        <span class="animate-bob text-4xl">🔐</span>
+        <p class="font-display text-lg text-ink-200">Blank slate. Hidden code.</p>
+        <p class="text-sm text-ink-400">Make your first guess — every miss is a clue.</p>
       </div>
     </div>
   </div>
@@ -99,10 +73,10 @@ function pad(n: number): string {
 
 <style scoped>
 .row-enter-active {
-  transition: all 0.3s ease;
+  transition: all 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .row-enter-from {
   opacity: 0;
-  transform: translateY(-10px) scale(0.95);
+  transform: translateY(-12px) scale(0.95);
 }
 </style>

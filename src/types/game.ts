@@ -27,19 +27,34 @@ export type TeamId = 'alpha' | 'bravo' | 'charlie' | 'delta';
 
 export const TEAM_ORDER: TeamId[] = ['alpha', 'bravo', 'charlie', 'delta'];
 
+export type TeamColor = 'cyan' | 'magenta' | 'yellow' | 'green';
+
 export interface TeamMeta {
   id: TeamId;
   name: string;
-  /** Tailwind neon color key used across the UI. */
-  color: 'cyan' | 'magenta' | 'yellow' | 'green';
+  /** Color key used across the UI. */
+  color: TeamColor;
+  /** Team mascot shown on badges. */
+  mascot: string;
 }
 
 export const TEAM_META: Record<TeamId, TeamMeta> = {
-  alpha: { id: 'alpha', name: 'Alpha', color: 'cyan' },
-  bravo: { id: 'bravo', name: 'Bravo', color: 'magenta' },
-  charlie: { id: 'charlie', name: 'Charlie', color: 'yellow' },
-  delta: { id: 'delta', name: 'Delta', color: 'green' },
+  alpha: { id: 'alpha', name: 'Neon Foxes', color: 'cyan', mascot: '🦊' },
+  bravo: { id: 'bravo', name: 'Pink Krakens', color: 'magenta', mascot: '🐙' },
+  charlie: { id: 'charlie', name: 'Gold Lions', color: 'yellow', mascot: '🦁' },
+  delta: { id: 'delta', name: 'Lime Frogs', color: 'green', mascot: '🐸' },
 };
+
+/** Code length bounds (boosters can never push a code outside these). */
+export const MIN_CODE_LENGTH = 3;
+export const MAX_CODE_LENGTH = 8;
+
+/** Seconds a solver has to pick a booster before one is auto-picked. */
+export const BOOSTER_PICK_SECONDS = 20;
+/** Seconds after which the host stops waiting for a pending booster pick. */
+export const BOOSTER_WAIT_LIMIT_SECONDS = 30;
+/** Pool step used by Team Boost / Sabotage. */
+export const BOOST_STEP = { time: 60, tries: 2 } as const;
 
 // ------------------------------------------------------------------
 // Players & teams
@@ -67,7 +82,7 @@ export interface Player {
   teamId: TeamId;
   isHost: boolean;
   connected: boolean;
-  /** Score accumulated across all finished rounds. */
+  /** Score banked from all FINISHED rounds (live round score is on the board). */
   totalScore: number;
   /** Cumulative stats across rounds. */
   stats: PlayerStats;
@@ -77,8 +92,6 @@ export interface Team {
   id: TeamId;
   name: string;
   memberIds: string[];
-  /** Cumulative score across rounds. */
-  score: number;
 }
 
 // ------------------------------------------------------------------
@@ -173,19 +186,19 @@ export const BOOSTERS: Record<BoosterType, Booster> = {
   sabotage: {
     type: 'sabotage',
     label: 'Sabotage',
-    description: '-1 min (or -2 tries) from every enemy team.',
+    description: '−1 min (or −2 tries) from every enemy team.',
     icon: '💣',
   },
   difficultyUp: {
     type: 'difficultyUp',
     label: 'Difficulty Up',
-    description: '+1 digit to all enemy codes for the rest of the round.',
+    description: '+1 digit to every enemy code still in play.',
     icon: '🔥',
   },
   mercy: {
     type: 'mercy',
     label: 'Mercy',
-    description: '-1 digit from your own / a teammate code.',
+    description: '−1 digit from a teammate who is still cracking.',
     icon: '🕊️',
   },
 };
@@ -209,8 +222,30 @@ export interface PlayerBoard {
   roundScore: number;
   /** Hints purchased this round (text clues). */
   hintsUsed: string[];
-  /** ms timestamp the player solved, used for finish ordering. */
+  /** Server-clock ms timestamp the player solved, used for finish ordering. */
   solvedAt: number | null;
+  /** True between solving and picking a booster (host waits on this). */
+  boosterPending: boolean;
+  /**
+   * Monotonic revision, bumped by the board's OWNER on every change. When two
+   * copies of a board disagree, the higher revision wins, so a stale host
+   * snapshot can never roll back a player's own guesses.
+   */
+  rev: number;
+}
+
+/**
+ * One change to a team's pool (seconds or tries). Pools are never sent as
+ * absolute values mid-round: every change is an entry with a unique id, so
+ * concurrent changes from different players can't overwrite each other and
+ * replaying an entry is harmless.
+ */
+export interface PoolDelta {
+  id: string;
+  teamId: TeamId;
+  delta: number;
+  reason: 'guess' | 'hint' | 'teamBoost' | 'sabotage';
+  actorId: string;
 }
 
 // ------------------------------------------------------------------
@@ -228,16 +263,19 @@ export interface GameState {
   teams: Record<string, Team>;
   boards: Record<string, PlayerBoard>;
   /**
-   * Per-TEAM pool: seconds (time mode) or tries (tries mode) remaining.
-   * Each team has its own pool — hints/boosters only affect the acting team.
-   * In time mode this is the pool value "banked" at the last round start;
-   * live remaining time subtracts elapsed since `roundStartedAt`.
+   * Per-TEAM pool banked at the start of the current round: seconds (time
+   * mode) or tries (tries mode). Live remaining = banked + ledger deltas
+   * (− elapsed, in time mode).
    */
   teamPools: Record<string, number>;
-  /** Server (host) epoch ms when the current round's clock started. */
+  /** Pool changes made during the current round, keyed by delta id. */
+  ledger: Record<string, PoolDelta>;
+  /** Shared server-clock epoch ms when the current round's clock started. */
   roundStartedAt: number | null;
   /** Finish order (playerIds) for the current round. */
   finishOrder: string[];
+  /** True once the current round's scores were banked into player totals. */
+  roundFolded: boolean;
 }
 
 export interface LeaderboardPlayerRow {
@@ -275,9 +313,9 @@ export type GameEventType =
   | 'gameStarted'
   | 'guessMade'
   | 'playerSolved'
+  | 'playerFailed'
   | 'boosterChosen'
-  | 'poolUpdated'
-  | 'roundAdvanced'
+  | 'codeResized'
   | 'gameFinished'
   | 'hintPurchased';
 
@@ -308,6 +346,7 @@ export type NotificationKind =
   | 'mercy' // our/teammate code shrank
   | 'solved' // someone solved
   | 'hint' // a teammate bought a hint
+  | 'failed' // out of time / tries
   | 'info'; // generic
 
 export interface GameNotification {
@@ -336,24 +375,41 @@ export type PlayerLeftEvent = BaseEvent<'playerLeft', { playerId: string }>;
 export type TeamChangedEvent = BaseEvent<'teamChanged', { playerId: string; teamId: TeamId }>;
 export type ConfigUpdatedEvent = BaseEvent<'configUpdated', { config: RoomConfig }>;
 export type GameStartedEvent = BaseEvent<'gameStarted', { state: GameState }>;
-export type GuessMadeEvent = BaseEvent<'guessMade', { playerId: string; result: GuessResult }>;
+export type GuessMadeEvent = BaseEvent<
+  'guessMade',
+  { playerId: string; round: number; result: GuessResult; rev: number; delta?: PoolDelta }
+>;
 export type PlayerSolvedEvent = BaseEvent<
   'playerSolved',
-  { playerId: string; roundScore: number; finishRank: number }
+  { playerId: string; round: number; roundScore: number; solvedAt: number; rev: number }
+>;
+export type PlayerFailedEvent = BaseEvent<
+  'playerFailed',
+  { playerId: string; round: number; rev: number }
 >;
 export type BoosterChosenEvent = BaseEvent<
   'boosterChosen',
-  { playerId: string; booster: BoosterType; targetPlayerId?: string }
+  {
+    playerId: string;
+    round: number;
+    booster: BoosterType;
+    targetPlayerId?: string;
+    deltas: PoolDelta[];
+    rev: number;
+    auto?: boolean;
+  }
 >;
-export type PoolUpdatedEvent = BaseEvent<'poolUpdated', { pool: number; teamId: TeamId }>;
-export type RoundAdvancedEvent = BaseEvent<'roundAdvanced', { state: GameState }>;
+export type CodeResizedEvent = BaseEvent<
+  'codeResized',
+  { playerId: string; round: number; codeLength: number; changedPositions: number[]; rev: number }
+>;
 export type GameFinishedEvent = BaseEvent<
   'gameFinished',
   { leaderboard: LeaderboardRow[]; state: GameState }
 >;
 export type HintPurchasedEvent = BaseEvent<
   'hintPurchased',
-  { playerId: string; teamId: TeamId; hint: string; newPool: number }
+  { playerId: string; round: number; teamId: TeamId; hint: string; delta: PoolDelta; rev: number }
 >;
 export type GameEvent =
   | StateSyncEvent
@@ -364,9 +420,9 @@ export type GameEvent =
   | GameStartedEvent
   | GuessMadeEvent
   | PlayerSolvedEvent
+  | PlayerFailedEvent
   | BoosterChosenEvent
-  | PoolUpdatedEvent
-  | RoundAdvancedEvent
+  | CodeResizedEvent
   | GameFinishedEvent
   | HintPurchasedEvent;
 
@@ -426,7 +482,16 @@ export interface HintResponse {
   hint: string;
 }
 
+export interface ResizeCodeResponse {
+  ok: true;
+  codeLength: number;
+  /** Positions (in the new code) whose digit changed; must be unlocked. */
+  changedPositions: number[];
+}
+
 export interface ApiError {
   ok: false;
   error: string;
+  /** Present on a length mismatch: the code's real current length. */
+  codeLength?: number;
 }

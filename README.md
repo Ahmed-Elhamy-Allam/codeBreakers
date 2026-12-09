@@ -6,7 +6,7 @@ shared pool of tries) across **3 rounds**. Crack it first to earn tactical
 **boosters and destroyers**. Built fully in TypeScript.
 
 - **Frontend:** Vue 3 (`<script setup lang="ts">`) + Vite
-- **Styling:** Tailwind CSS — dark cyber/terminal theme with neon accents
+- **Styling:** Tailwind CSS — "Arcade Vault" game theme (chunky 3D buttons, team mascots, ring timer, power-up cards)
 - **State:** Pinia (strongly typed)
 - **Real-time:** Ably (pub/sub + presence) via serverless token auth
 - **Backend:** Vercel Serverless Functions (TypeScript) + Upstash Redis
@@ -66,14 +66,53 @@ cp .env.example .env.local   # (PowerShell: Copy-Item .env.example .env.local)
 
 ## 4. Run locally
 
-Because the game relies on serverless API routes, use the Vercel dev server so
-`/api/*` works end-to-end:
-
 ```bash
-npm run dev:vercel     # runs `vercel dev` → serves Vite + /api functions
+npm run dev            # http://localhost:5173
 ```
 
-Pure frontend-only preview (no API) is available via `npm run dev`.
+**Why `/api` used to 404:** `npm run dev` starts only Vite, the frontend
+server. The `/api/*` routes are Vercel serverless functions that Vite can't
+run, so `POST /api/auth-ably` returned 404. Without that token the browser
+can't connect to Ably, and Ably is what carries players to each other.
+
+**Now:** the dev server forwards `/api/*` to the deployed app
+(`https://code-breakers-flax.vercel.app`, set in `vite.config.ts`). Your local
+frontend uses the real Ably + Redis, so real multiplayer works with no keys on
+your machine.
+
+| Command | What runs locally | Backend |
+|---|---|---|
+| `npm run dev` | frontend | deployed `/api` (Ably + Redis) |
+| `npm run dev:lan` | same, reachable on your network | lets friends on your Wi-Fi open `http://<your-ip>:5173` |
+| `npm run dev:vercel` | frontend **and** `/api` | your own `.env.local` keys |
+| `npm run dev:offline` | everything, in the browser | none; tabs play each other |
+
+Use another deployment (e.g. a Vercel preview) with
+`VITE_API_PROXY=https://… npm run dev`, or turn the proxy off with
+`VITE_API_PROXY=off`.
+
+> ⚠️ **Everyone in a room must run the same version of the game.** The
+> redesign changed the realtime messages, so a player on the old deployed site
+> can't share a room with someone running this branch. Either everyone runs
+> this branch (`npm run dev` / `dev:lan`), or deploy it (a Vercel preview of
+> the `redesign` branch works) and share that URL. Also deploy the branch's
+> `/api` changes: they fix the Mercy-in-hard-mode code bug on the server.
+
+## Tests
+
+```bash
+npm test               # 178 tests: rules engine, API handlers, multiplayer sims, UI
+npm run test:coverage
+```
+
+- `tests/integration/multiplayer.test.ts` runs whole games with several
+  simulated players. They talk over an in-memory Ably stand-in, and every
+  guess, hint and resize goes through the **real** serverless handlers backed
+  by in-memory Redis. It covers boosters, races, disconnects, host migration,
+  rejoin, missed messages, clock skew, and tries and time limits.
+- `tests/unit/engine.test.ts` covers the pure rules in `src/game/engine.ts`.
+- `tests/api/*` covers code generation, scoring and every endpoint.
+- `tests/components/*` covers the views and components.
 
 ## 5. Build / deploy
 
@@ -127,7 +166,9 @@ api/                     Vercel serverless (TypeScript)
 src/
   types/game.ts          all domain models + Ably event contracts
   services/              ably.ts, api.ts, SoundService.ts
-  stores/gameStore.ts    the full game loop (Pinia)
+  game/engine.ts         pure game rules (pools, scoring, merging, round flow)
+  stores/gameStore.ts    the game loop on top of the engine (Pinia)
+  dev/offline.ts         dev-only offline transport + API
   router/                vue-router routes
   views/                 HomeView, LobbyView, GameRoom
   components/            CodeInput, GuessHistory, PoolMeter,
