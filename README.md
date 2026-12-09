@@ -141,15 +141,27 @@ vercel env add ABLY_API_KEY
    - 🟩 **green** = right digit, right place → permanently locked.
    - 🟨 **yellow count** = right digit, wrong place.
    - ⬛ absent = not in the code.
-4. Crack it to pick a **booster/destroyer**:
-   - ⚡ **Team Boost** (+time/tries to your team)
-   - 💣 **Sabotage** (−time/tries to enemies)
-   - 🔥 **Difficulty Up** (+1 digit to enemy codes)
-   - 🕊️ **Mercy** (−1 digit for you or a teammate)
-5. Hints cost from the shared pool and only ever give **math puzzles**
-   (sum, average, product…), never exact digits.
-6. After 3 rounds the **leaderboard** shows each team's score, time consumed,
-   and total tries.
+4. Crack it and you're dealt **3 random power-up cards** (common / rare / epic)
+   from an 11-card deck — keep one:
+   - ⚡ **Team Boost**, 🛡️ **Shield** (blocks the next attack), ✖️2 **Double Down**
+   - 💣 **Sabotage**, 🧊 **Freeze** (8s), 🌫️ **Fog** (12s), 🔀 **Keypad Scramble** (15s),
+     🦹 **Steal** (from the leading team), 🔥 **Difficulty Up**
+   - 🕊️ **Mercy** (−1 digit for a teammate), 🔍 **X-Ray** (reveals a teammate's digit)
+5. Hints cost from the shared pool and give math or position clues (never a
+   digit). They never repeat and get cheaper the longer you've been guessing.
+6. 🔥 Two or more improving guesses in a row put you **on fire** for bonus points.
+   Everyone sees each player's live progress, and a ⚠️ alert fires when a rival
+   is one digit away. Fling 😂 🔥 💀 emotes at any time.
+7. At the end the podium shows scores, **awards** (Sniper, Saboteur, Clutch, Big
+   Brain, On Fire, Turtle), XP earned, a **share card**, and a host **Rematch** button.
+
+**Game types:** Classic · 🤝 Relay (one code per team, take turns) · 🐉 Boss Vault
+(the whole room vs one giant code) · ⚡ Blitz (1-minute rounds) — plus an optional
+⚔️ **sudden-death finale** (same code for everyone, first crack wins +1500).
+
+**Also:** 🗓️ **Daily Vault** (solo daily code with a global leaderboard,
+`POST /api/daily`), 📺 **TV mode** (watch a room on a big screen), and local
+**XP / levels / tile skins**. The ✨ *What's new* button in the header lists it all.
 
 ---
 

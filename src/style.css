@@ -209,3 +209,76 @@ body {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/* ---------- On fire (streak) ---------- */
+.tile-fire {
+  border-color: #ff8a3d !important;
+  box-shadow:
+    0 4px 0 0 #a8420a,
+    0 0 18px rgba(255, 138, 61, 0.75),
+    inset 0 -10px 18px -8px rgba(255, 90, 30, 0.6) !important;
+  animation: fire-flicker 0.9s ease-in-out infinite alternate;
+}
+@keyframes fire-flicker {
+  from {
+    filter: brightness(1);
+  }
+  to {
+    filter: brightness(1.18) saturate(1.2);
+  }
+}
+
+/* ---------- Freeze overlay ---------- */
+.frost {
+  background:
+    radial-gradient(circle at 20% 30%, rgba(255, 255, 255, 0.35), transparent 40%),
+    radial-gradient(circle at 80% 70%, rgba(180, 240, 255, 0.35), transparent 45%),
+    rgba(120, 210, 255, 0.35);
+  backdrop-filter: blur(3px) saturate(0.6);
+  border: 3px solid rgba(200, 245, 255, 0.9);
+  box-shadow: inset 0 0 40px rgba(255, 255, 255, 0.6);
+}
+
+/* ---------- Tile skins (unlocked with XP) ---------- */
+.skin-neon .tile-idle {
+  background: rgba(15, 8, 41, 0.6);
+  border-color: #2ee6ff;
+  box-shadow: 0 0 10px rgba(46, 230, 255, 0.45);
+}
+.skin-neon .tile-correct {
+  background: rgba(33, 208, 122, 0.15);
+  color: #7cff4f;
+  box-shadow: 0 0 14px rgba(124, 255, 79, 0.7);
+}
+.skin-neon .tile-present {
+  background: rgba(255, 210, 63, 0.12);
+  color: #ffd23f;
+  box-shadow: 0 0 14px rgba(255, 210, 63, 0.7);
+}
+.skin-candy .tile-idle {
+  background: repeating-linear-gradient(45deg, #5b2a9c 0 8px, #6c35b5 8px 16px);
+  border-color: #ff9dd2;
+}
+.skin-candy .tile-correct {
+  background: repeating-linear-gradient(45deg, #21d07a 0 8px, #4ee699 8px 16px);
+  border-color: #fff;
+}
+.skin-candy .tile-present {
+  background: repeating-linear-gradient(45deg, #ffb020 0 8px, #ffd23f 8px 16px);
+  border-color: #fff;
+}
+.skin-gold .tile-idle {
+  background: linear-gradient(180deg, #4a3a12, #2a1f05);
+  border-color: #c99a2e;
+  color: #ffe9a8;
+}
+.skin-gold .tile-correct {
+  background: linear-gradient(180deg, #fff3b0, #ffd23f 55%, #c98a00);
+  border-color: #fff3b0;
+  color: #3a2700;
+}
+.skin-gold .tile-present {
+  background: linear-gradient(180deg, #e7d8ff, #a68cff);
+  border-color: #fff;
+  color: #1a0f45;
+}

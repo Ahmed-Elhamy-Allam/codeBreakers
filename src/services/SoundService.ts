@@ -30,7 +30,12 @@ type SoundName =
   | 'tick'
   | 'countdown'
   | 'go'
-  | 'whoosh';
+  | 'whoosh'
+  | 'emote'
+  | 'freeze'
+  | 'shield'
+  | 'streak'
+  | 'steal';
 
 export interface SoundPlayer {
   play(name: SoundName): void;
@@ -482,6 +487,35 @@ class SoundServiceImpl implements SoundPlayer {
         this.kick(0, 0.7);
         this.chord(['A5', 'C#6', 'E6', 'A6'], { duration: 0.6, type: 'square', gain: 0.07, unison: 1, filter: 6000, filterTo: 1500, echo: 0.35 });
         this.noise({ duration: 0.8, gain: 0.16, freq: 6000, echo: 0.3 });
+        break;
+      case 'emote':
+        // Bubbly "bloop" for a flying reaction.
+        this.tone({ freq: n('C5'), sweepTo: n('G5'), type: 'sine', duration: 0.12, gain: 0.18 });
+        this.tone({ freq: n('G5'), sweepTo: n('C6'), type: 'triangle', duration: 0.1, gain: 0.1, start: 0.06 });
+        break;
+      case 'freeze':
+        // Ice crackle: glassy descending shimmer + crunchy noise.
+        this.arp(['B7', 'F#7', 'D7', 'B6', 'F#6'], 0.04, { type: 'sine', gain: 0.1, echo: 0.4 });
+        this.noise({ duration: 0.5, gain: 0.12, type: 'highpass', freq: 6000, echo: 0.3 });
+        this.tone({ freq: n('B3'), type: 'triangle', duration: 0.6, gain: 0.1, vibrato: 4 });
+        break;
+      case 'shield':
+        // Force field: rising hum that locks with a bright clang.
+        this.tone({ freq: n('C3'), sweepTo: n('C4'), type: 'sawtooth', duration: 0.3, gain: 0.12, unison: 2, filter: 900, filterTo: 3000 });
+        this.chord(['C5', 'G5', 'C6'], { duration: 0.45, type: 'square', gain: 0.06, start: 0.26, filter: 5000, echo: 0.4 });
+        break;
+      case 'streak':
+        // On fire: fast whoosh up into a sizzling power chord.
+        this.noise({ duration: 0.25, gain: 0.12, type: 'bandpass', freq: 600, freqTo: 5000, q: 3 });
+        this.arp(['E5', 'G#5', 'B5', 'E6'], 0.035, { type: 'square', gain: 0.09, filter: 5000 }, 0.1);
+        this.chord(['E4', 'B4', 'E5'], { duration: 0.4, type: 'sawtooth', gain: 0.07, start: 0.24, unison: 1, filter: 3000, filterTo: 900 });
+        break;
+      case 'steal':
+        // Sneaky swipe: tip-toe blips then a cash "cha-ching".
+        this.tone({ freq: n('E5'), type: 'square', duration: 0.05, gain: 0.1, filter: 2500 });
+        this.tone({ freq: n('D#5'), type: 'square', duration: 0.05, gain: 0.1, start: 0.09, filter: 2500 });
+        this.noise({ duration: 0.2, gain: 0.14, type: 'bandpass', freq: 3000, freqTo: 600, q: 2, start: 0.18 });
+        this.chord(['E6', 'G#6', 'B6'], { duration: 0.35, type: 'triangle', gain: 0.1, start: 0.32, echo: 0.35 });
         break;
     }
   }

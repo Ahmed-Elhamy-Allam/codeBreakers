@@ -2,7 +2,8 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useGameStore } from '@/stores/gameStore';
-import { TEAM_META, ROUND_OPTIONS, type GameMode, type TeamId, type RoomConfig } from '@/types/game';
+import { TEAM_META, ROUND_OPTIONS, VARIANTS, type GameMode, type GameVariant, type TeamId, type RoomConfig } from '@/types/game';
+import EmoteBar from '@/components/EmoteBar.vue';
 import { sound } from '@/services/SoundService';
 import { avatarFor, teamClass } from '@/ui/teamStyle';
 
@@ -11,6 +12,7 @@ const store = useGameStore();
 
 onMounted(() => {
   if (!store.roomCode) void router.push('/');
+  else if (store.isTv) void router.push('/tv');
   else if (store.phase !== 'lobby') void router.push('/game');
 });
 
@@ -34,6 +36,12 @@ async function pushConfig(): Promise<void> {
 function setMode(m: GameMode): void {
   cfg.mode = m;
   cfg.hintCost = m === 'time' ? 60 : 3;
+  void pushConfig();
+}
+
+function setVariant(v: GameVariant): void {
+  cfg.variant = v;
+  if (v === 'bossVault') cfg.suddenDeath = false;
   void pushConfig();
 }
 
@@ -86,11 +94,12 @@ function leave(): void {
   void router.push('/');
 }
 
-const poolLabel = computed(() =>
-  store.config.mode === 'time'
+const poolLabel = computed(() => {
+  if (store.config.variant === 'blitz') return store.config.mode === 'time' ? '1 min / round' : '8 tries / round';
+  return store.config.mode === 'time'
     ? `${Math.round(store.config.totalTimeSeconds / 60)} min`
-    : `${store.config.totalTries} tries`,
-);
+    : `${store.config.totalTries} tries`;
+});
 </script>
 
 <template>
@@ -114,7 +123,8 @@ const poolLabel = computed(() =>
         </div>
       </div>
       <div class="flex items-center gap-3">
-        <span class="chip">👥 {{ store.playerList.length }} in room</span>
+        <span class="chip">👥 {{ store.competitors.length }} in room</span>
+        <span v-if="store.spectators.length" class="chip border-arcade-cyan text-arcade-cyan">📺 {{ store.spectators.length }} TV</span>
         <span v-if="store.isHost" class="chip border-arcade-yellow text-arcade-yellow">👑 You're host</span>
         <button class="btn-ghost btn-sm" @click="leave">Leave</button>
       </div>
@@ -129,7 +139,24 @@ const poolLabel = computed(() =>
         </p>
         <fieldset :disabled="!store.isHost" class="space-y-5 disabled:opacity-70">
           <div>
-            <p class="label">Mode</p>
+            <p class="label">Game type <span class="ml-1 rounded-full bg-arcade-pink px-1.5 text-[10px] text-white">NEW</span></p>
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                v-for="(v, id) in VARIANTS"
+                :key="id"
+                class="rounded-2xl border-2 px-3 py-2 text-left transition"
+                :class="cfg.variant === id ? 'border-arcade-yellow bg-arcade-yellow/15 shadow-glow-yellow' : 'border-ink-600 bg-ink-900/60 hover:border-ink-400'"
+                :aria-pressed="cfg.variant === id"
+                @click="setVariant(id)"
+              >
+                <span class="block font-display text-lg" :class="cfg.variant === id ? 'text-arcade-yellow' : 'text-ink-100'">{{ v.icon }} {{ v.label }}</span>
+                <span class="block text-xs text-ink-300">{{ v.blurb }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p class="label">Clock</p>
             <div class="grid grid-cols-2 gap-2">
               <button
                 v-for="m in [{ id: 'time', icon: '⏱️', label: 'Time' }, { id: 'tries', icon: '🎯', label: 'Tries' }] as const"
@@ -144,7 +171,10 @@ const poolLabel = computed(() =>
           </div>
 
           <div class="grid grid-cols-2 gap-3">
-            <div v-if="cfg.mode === 'time'">
+            <div v-if="cfg.variant === 'blitz'" class="flex items-center rounded-2xl border-2 border-dashed border-arcade-yellow/60 p-3 text-sm font-semibold text-arcade-yellow">
+              ⚡ Blitz: {{ cfg.mode === 'time' ? '60 seconds' : '8 tries' }} per team, every round.
+            </div>
+            <div v-else-if="cfg.mode === 'time'">
               <label class="label" for="cfg-minutes">Team clock (min)</label>
               <input
                 id="cfg-minutes"
@@ -226,6 +256,26 @@ const poolLabel = computed(() =>
               </div>
             </div>
           </div>
+
+          <label
+            class="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border-2 border-ink-600 bg-ink-900/60 p-4"
+            :class="cfg.variant === 'bossVault' ? 'opacity-50' : ''"
+          >
+            <span>
+              <span class="font-display text-lg text-arcade-red">⚔️ Sudden-death finale</span>
+              <span class="block text-sm text-ink-300">
+                {{ cfg.variant === 'bossVault' ? 'Not in Boss Vault — that one’s co-op.' : 'Last round: everyone gets the SAME code. First crack wins +1500.' }}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              class="peer sr-only"
+              :checked="cfg.suddenDeath"
+              :disabled="cfg.variant === 'bossVault'"
+              @change="setField('suddenDeath', ($event.target as HTMLInputElement).checked)"
+            />
+            <span class="toggle" aria-hidden="true"></span>
+          </label>
 
           <label class="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border-2 border-ink-600 bg-ink-900/60 p-4">
             <span>
@@ -334,6 +384,7 @@ const poolLabel = computed(() =>
           <div v-else class="card flex items-center justify-center gap-3 p-5 font-display text-xl text-ink-200">
             <span class="animate-bob">⏳</span> Waiting for the host to start…
           </div>
+          <EmoteBar class="mt-4" />
         </div>
       </section>
     </div>

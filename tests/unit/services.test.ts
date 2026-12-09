@@ -133,4 +133,27 @@ describe('offline dev API', () => {
     expect(err.data.codeLength).toBe(5);
     await expect(localApi.hint({ ...base, playerId: 'ghost' })).rejects.toThrow();
   });
+
+  it('deals shared codes and X-Rays like the server', async () => {
+    const base = { roomCode: 'R', round: 2 };
+    await localApi.createCode({ ...base, playerId: 'a', playerIds: ['a', 'b'], codeLength: 4, hardMode: false, lockCorrect: true });
+    const a = JSON.parse(localStorage.getItem('mpu:code:R:2:a')!).digits as number[];
+    expect(JSON.parse(localStorage.getItem('mpu:code:R:2:b')!).digits).toEqual(a);
+    const x = await localApi.xray({ ...base, playerId: 'a', known: [0, 1, 2] });
+    expect(x).toEqual({ hint: `X-Ray: slot 4 is ${a[3]}.`, position: 3 });
+  });
+
+  it('runs a local Daily Vault', async () => {
+    const info = await localApi.daily.info();
+    expect(info.codeLength).toBe(5);
+    await localApi.daily.guess('me', [0, 1, 2, 3, 4]);
+    const code = JSON.parse(localStorage.getItem(`mpu:daily:${info.date}:code`)!) as number[];
+    const win = await localApi.daily.guess('me', code);
+    expect(win.result.solved).toBe(true);
+    expect(win.tries).toBe(2);
+    await expect(localApi.daily.guess('me', code)).rejects.toThrow(/already/);
+    await localApi.daily.submit('me', 'Ada');
+    const board = await localApi.daily.board('me');
+    expect(board.top.map((e) => e.name)).toEqual(['Ada']);
+  });
 });

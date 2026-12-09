@@ -10,7 +10,33 @@ const props = defineProps<{
   disabled: boolean;
   /** A guess is on its way to the server. */
   busy?: boolean;
+  /** Keypad Scramble: a seed while scrambled (keys shuffled + remapped). */
+  scrambleSeed?: string | null;
+  /** 2+ improving guesses in a row. */
+  onFire?: boolean;
 }>();
+
+/** Deterministic shuffle of 0-9 from a seed string. */
+function permutation(seed: string): number[] {
+  let h = 2166136261;
+  for (const ch of seed) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+  const rand = () => {
+    h = Math.imul(h ^ (h >>> 15), 2246822507);
+    h = Math.imul(h ^ (h >>> 13), 3266489909);
+    return ((h ^= h >>> 16) >>> 0) / 4294967296;
+  };
+  const a = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+const perm = computed(() => (props.scrambleSeed ? permutation(props.scrambleSeed) : null));
+/** Keypad order: shuffled while scrambled. */
+const keypad = computed(() => perm.value ?? [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
+/** A typed digit, remapped while scrambled. */
+const mapKey = (d: number): number => (perm.value ? perm.value[d] : d);
 
 const emit = defineEmits<{
   (e: 'submit', guess: number[]): void;
@@ -105,7 +131,7 @@ function onInput(i: number, ev: Event): void {
   const el = ev.target as HTMLInputElement;
   const val = el.value.replace(/[^0-9]/g, '').slice(-1);
   el.value = val;
-  setDigit(i, val === '' ? null : Number(val));
+  setDigit(i, val === '' ? null : mapKey(Number(val)));
 }
 
 function backspace(i: number): void {
@@ -124,7 +150,7 @@ function onKeydown(i: number, ev: KeyboardEvent): void {
   if (/^[0-9]$/.test(ev.key) && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
     // Physical keyboards: always replace the slot's digit, filled or not.
     ev.preventDefault();
-    setDigit(i, Number(ev.key));
+    setDigit(i, mapKey(Number(ev.key)));
     return;
   }
   switch (ev.key) {
@@ -201,6 +227,7 @@ defineExpose({
         :disabled="disabled || isLocked(i)"
         class="tile h-16 w-12 cursor-pointer text-center text-4xl caret-transparent outline-none transition-all duration-150 sm:h-20 sm:w-16 sm:text-5xl"
         :class="[
+          onFire && !isLocked(i) ? 'tile-fire' : '',
           isLocked(i)
             ? 'tile-correct animate-lockIn'
             : d != null
@@ -214,6 +241,13 @@ defineExpose({
       />
     </div>
 
+    <p v-if="scrambleSeed" class="animate-wiggle text-sm font-bold text-arcade-pink" role="status">
+      🔀 SCRAMBLED! Keys are shuffled and your keyboard is remapped.
+    </p>
+    <p v-else-if="onFire" class="animate-pulseSoft text-sm font-bold text-arcade-yellow" role="status">
+      🔥 ON FIRE — keep improving for bonus points!
+    </p>
+
     <p v-if="allSame" class="animate-pop text-sm font-semibold text-arcade-red" role="alert">
       ⚠ All digits the same? Nope — mix it up!
     </p>
@@ -221,10 +255,11 @@ defineExpose({
     <!-- Keypad -->
     <div class="grid w-full max-w-xs grid-cols-5 gap-2" aria-label="Keypad">
       <button
-        v-for="n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]"
+        v-for="n in keypad"
         :key="n"
         type="button"
         class="btn-ghost btn-sm h-11 px-0 font-display text-xl"
+        :class="scrambleSeed ? 'border-arcade-pink text-arcade-pink' : ''"
         :disabled="disabled"
         @click="pad(n)"
       >

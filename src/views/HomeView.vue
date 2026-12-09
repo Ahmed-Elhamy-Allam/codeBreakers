@@ -6,11 +6,13 @@ import { BOOSTERS, DEFAULT_ROOM_CONFIG } from '@/types/game';
 import { sound } from '@/services/SoundService';
 import { loadSession, clearSession, type SavedSession } from '@/services/session';
 import HowToPlayModal from '@/components/HowToPlayModal.vue';
+import ProfileCard from '@/components/ProfileCard.vue';
+import { loadProfile } from '@/services/profile';
 
 const router = useRouter();
 const store = useGameStore();
 
-const tab = ref<'host' | 'join'>('host');
+const tab = ref<'host' | 'join' | 'tv'>('host');
 const name = ref('');
 const roomCode = ref('');
 const busy = ref(false);
@@ -26,6 +28,7 @@ onMounted(() => {
   sound.startMusic('/audio/ciara-level-up.mp3');
   saved.value = store.roomCode ? null : loadSession();
   if (saved.value) name.value = saved.value.name;
+  else if (!name.value) name.value = loadProfile().name;
   demoTimer = window.setInterval(() => {
     const i = Math.floor(Math.random() * 4);
     demo.value[i] = demo.value[i] === null ? Math.floor(Math.random() * 10) : null;
@@ -36,7 +39,7 @@ onUnmounted(() => {
   window.clearInterval(demoTimer);
 });
 
-function selectTab(t: 'host' | 'join'): void {
+function selectTab(t: 'host' | 'join' | 'tv'): void {
   tab.value = t;
   err.value = null;
   sound.play('click');
@@ -103,17 +106,36 @@ function forgetSaved(): void {
   saved.value = null;
 }
 
+/** Big-screen mode: join as a watcher and show the whole room. */
+async function watchOnTv(): Promise<void> {
+  if (roomCode.value.trim().length < 4) {
+    err.value = 'Enter the room code shown in the lobby.';
+    return;
+  }
+  busy.value = true;
+  err.value = null;
+  try {
+    sound.play('click');
+    await store.joinRoom('📺 TV', roomCode.value.trim(), { spectator: true });
+    await router.push('/tv');
+  } catch (e) {
+    err.value = (e as Error).message;
+  } finally {
+    busy.value = false;
+  }
+}
+
 function submit(): void {
   if (tab.value === 'host') void host();
+  else if (tab.value === 'tv') void watchOnTv();
   else void join();
 }
 
 const boosters = Object.values(BOOSTERS);
-const boosterTint: Record<string, string> = {
-  teamBoost: 'from-arcade-lime/30 border-arcade-lime',
-  sabotage: 'from-arcade-red/30 border-arcade-red',
-  difficultyUp: 'from-arcade-pink/30 border-arcade-pink',
-  mercy: 'from-arcade-cyan/30 border-arcade-cyan',
+const rarityTint: Record<string, string> = {
+  common: 'from-arcade-cyan/25 border-arcade-cyan',
+  rare: 'from-arcade-pink/30 border-arcade-pink',
+  epic: 'from-arcade-yellow/30 border-arcade-yellow',
 };
 </script>
 
@@ -182,7 +204,7 @@ const boosterTint: Record<string, string> = {
           </div>
         </div>
 
-        <div class="mb-6 grid grid-cols-2 gap-2 rounded-2xl bg-ink-950/60 p-1.5" role="tablist">
+        <div class="mb-6 grid grid-cols-3 gap-2 rounded-2xl bg-ink-950/60 p-1.5" role="tablist">
           <button
             role="tab"
             :aria-selected="tab === 'host'"
@@ -201,20 +223,31 @@ const boosterTint: Record<string, string> = {
           >
             🚪 Join
           </button>
+          <button
+            role="tab"
+            :aria-selected="tab === 'tv'"
+            class="rounded-xl py-3 font-display text-lg uppercase tracking-wide transition"
+            :class="tab === 'tv' ? 'bg-arcade-pink text-white shadow-[0_4px_0_0_#a8155c]' : 'text-ink-300 hover:text-white'"
+            @click="selectTab('tv')"
+          >
+            📺 TV
+          </button>
         </div>
 
-        <label class="label" for="player-name">Player name</label>
-        <input
-          id="player-name"
-          v-model="name"
-          maxlength="16"
-          placeholder="e.g. Captain Cipher"
-          autocomplete="nickname"
-          class="input-game mb-4"
-          @keyup.enter="submit"
-        />
+        <template v-if="tab !== 'tv'">
+          <label class="label" for="player-name">Player name</label>
+          <input
+            id="player-name"
+            v-model="name"
+            maxlength="16"
+            placeholder="e.g. Captain Cipher"
+            autocomplete="nickname"
+            class="input-game mb-4"
+            @keyup.enter="submit"
+          />
+        </template>
 
-        <template v-if="tab === 'join'">
+        <template v-if="tab === 'join' || tab === 'tv'">
           <label class="label" for="room-code">Room code</label>
           <input
             id="room-code"
@@ -226,7 +259,10 @@ const boosterTint: Record<string, string> = {
             @input="roomCode = roomCode.toUpperCase()"
             @keyup.enter="submit"
           />
-          <p class="mb-5 text-sm text-ink-300">🧭 You'll pick your team in the lobby.</p>
+          <p v-if="tab === 'join'" class="mb-5 text-sm text-ink-300">🧭 You'll pick your team in the lobby.</p>
+          <p v-else class="mb-5 text-sm text-ink-300">
+            📺 Put the whole room on a big screen: live scores, progress and reactions. This screen just watches.
+          </p>
         </template>
         <p v-else class="mb-5 text-sm text-ink-300">
           🛠️ You set the rules: mode, timer, teams and difficulty. Then invite your crew.
@@ -242,15 +278,33 @@ const boosterTint: Record<string, string> = {
 
         <button
           class="w-full text-xl"
-          :class="tab === 'host' ? 'btn-yellow' : 'btn-cyan'"
+          :class="tab === 'host' ? 'btn-yellow' : tab === 'tv' ? 'btn-pink' : 'btn-cyan'"
           :disabled="busy"
           @click="submit"
         >
           <span v-if="busy" class="animate-pulseSoft">Connecting…</span>
-          <template v-else>{{ tab === 'host' ? 'Create room' : 'Join room' }} ▶</template>
+          <template v-else>{{ tab === 'host' ? 'Create room' : tab === 'tv' ? 'Watch on this screen' : 'Join room' }} ▶</template>
         </button>
         <p class="mt-4 text-center text-xs font-semibold text-ink-400">No sign-up. Just a name.</p>
       </section>
+    </div>
+
+    <!-- Daily Vault + profile -->
+    <div class="mt-10 grid gap-6 lg:grid-cols-2">
+      <RouterLink
+        to="/daily"
+        class="card group relative flex items-center gap-5 overflow-hidden p-6 transition hover:-translate-y-1 hover:border-arcade-lime hover:shadow-glow-lime"
+      >
+        <span class="shine"></span>
+        <span class="flex h-20 w-20 shrink-0 animate-bob items-center justify-center rounded-3xl bg-arcade-lime text-5xl shadow-[0_5px_0_0_#3c9e1c]">🗓️</span>
+        <div>
+          <p class="chip mb-1 border-arcade-lime text-[10px] text-arcade-lime">NEW · SOLO</p>
+          <p class="font-display text-3xl">Daily Vault</p>
+          <p class="text-ink-200">One code a day for everyone. Fewest guesses tops the global leaderboard.</p>
+          <p class="mt-2 font-display text-arcade-lime group-hover:underline">Play today's vault ▶</p>
+        </div>
+      </RouterLink>
+      <ProfileCard />
     </div>
 
     <!-- How it works -->
@@ -286,8 +340,9 @@ const boosterTint: Record<string, string> = {
           v-for="b in boosters"
           :key="b.type"
           class="rounded-3xl border-2 bg-gradient-to-b to-ink-800 p-5 text-center shadow-card transition hover:-translate-y-1 hover:rotate-1"
-          :class="boosterTint[b.type]"
+          :class="rarityTint[b.rarity]"
         >
+          <p class="mb-1 text-[10px] font-bold tracking-widest text-ink-300">{{ b.rarity.toUpperCase() }}</p>
           <div class="text-5xl">{{ b.icon }}</div>
           <p class="mt-2 font-display text-xl">{{ b.label }}</p>
           <p class="text-sm text-ink-200">{{ b.description }}</p>

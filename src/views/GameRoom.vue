@@ -10,7 +10,9 @@ import CodeInput from '@/components/CodeInput.vue';
 import BoosterModal from '@/components/BoosterModal.vue';
 import CountdownOverlay from '@/components/CountdownOverlay.vue';
 import Leaderboard from '@/components/Leaderboard.vue';
-import { TEAM_META } from '@/types/game';
+import EmoteBar from '@/components/EmoteBar.vue';
+import { TEAM_META, VARIANTS, type RoundKind } from '@/types/game';
+import { onFire, roundKind } from '@/game/engine';
 import { teamClass } from '@/ui/teamStyle';
 
 const router = useRouter();
@@ -28,6 +30,10 @@ function onVisible(): void {
 onMounted(() => {
   if (!store.roomCode) {
     void router.push('/');
+    return;
+  }
+  if (store.isTv) {
+    void router.push('/tv');
     return;
   }
   store.tick();
@@ -94,6 +100,22 @@ async function skipRound(): Promise<void> {
 }
 
 const hints = computed(() => board.value?.hintsUsed ?? []);
+const reveals = computed(() => board.value?.reveals ?? []);
+
+const KIND_BADGE: Record<RoundKind, { label: string; cls: string } | null> = {
+  classic: null,
+  relay: { label: '🤝 RELAY — one code per team, take turns', cls: 'border-arcade-cyan text-arcade-cyan' },
+  boss: { label: '🐉 BOSS VAULT — everyone vs one giant code', cls: 'border-arcade-lime text-arcade-lime' },
+  suddenDeath: { label: '⚔️ SUDDEN DEATH — same code for all, first crack wins', cls: 'border-arcade-red text-arcade-red' },
+};
+const kindBadge = computed(() => KIND_BADGE[store.kind]);
+const nextKind = computed(() => KIND_BADGE[roundKind(store.config, store.round + 1)]);
+const shared = computed(() => (store.kind === 'relay' ? 'team' : store.kind === 'boss' ? 'room' : null));
+const frozenFor = computed(() => Math.max(0, Math.ceil((store.frozenUntil - store.nowMs) / 1000)));
+const scrambleSeed = computed(() => (store.scrambleUntil > store.nowMs ? String(store.scrambleUntil) : null));
+const fogged = computed(() => store.fogUntil > store.nowMs);
+const turnName = computed(() => (store.relayTurnId ? store.players[store.relayTurnId]?.name : null));
+const beaten = computed(() => store.kind === 'suddenDeath' && store.finishOrder.length > 0 && myStatus.value === 'failed');
 const unit = computed(() => (store.config.mode === 'time' ? 's' : ' tries'));
 const myTeam = computed(() => (store.localTeamId ? TEAM_META[store.localTeamId] : null));
 const teammatesCracking = computed(() =>
@@ -112,8 +134,15 @@ const teammatesCracking = computed(() =>
     <h1 class="animate-slam font-display text-6xl">
       <span class="title-stroke text-gradient-gold">ROUND CLEAR!</span>
     </h1>
-    <p class="mt-3 text-lg font-semibold text-ink-200">Scores are banked. Leftover time rolls over.</p>
+    <p class="mt-3 text-lg font-semibold text-ink-200">
+      Scores are banked.
+      {{ store.config.variant === 'blitz' ? 'Blitz resets the clock every round.' : 'Leftover time rolls over.' }}
+    </p>
+    <p v-if="nextKind" class="chip mx-auto mt-4 animate-heartbeat py-2 text-sm" :class="nextKind.cls">
+      NEXT UP: {{ nextKind.label }}
+    </p>
     <TeamScoreboard class="mx-auto mt-8 text-left" />
+    <EmoteBar class="mt-5" />
     <div v-if="store.isHost" class="mt-8 flex flex-col items-center gap-3">
       <button class="btn-lime px-10 py-4 text-2xl" @click="store.nextRound()">
         ▶ Start round {{ store.round + 1 }}
@@ -134,6 +163,10 @@ const teammatesCracking = computed(() =>
         <span class="chip border-arcade-pink py-2 text-sm text-arcade-pink">
           ROUND {{ store.round }} / {{ store.config.rounds }}
         </span>
+        <span v-if="store.config.variant === 'blitz'" class="chip border-arcade-yellow py-2 text-sm text-arcade-yellow">
+          {{ VARIANTS.blitz.icon }} BLITZ
+        </span>
+        <span v-if="kindBadge" class="chip py-2 text-sm" :class="kindBadge.cls">{{ kindBadge.label }}</span>
         <span v-if="myTeam" class="chip py-2 text-sm team-text team-border" :class="teamClass(store.localTeamId)">
           {{ myTeam.mascot }} {{ myTeam.name }}
         </span>
@@ -157,20 +190,30 @@ const teammatesCracking = computed(() =>
             <p class="font-display text-lg">🧩 Hints</p>
             <button
               class="btn-pink btn-sm"
-              :disabled="!store.canGuess || store.hintInFlight || store.remaining <= store.config.hintCost"
+              :disabled="myStatus !== 'cracking' || store.isSpectator || store.countdownMs > 0 || store.hintInFlight || store.remaining <= store.hintCost"
               @click="store.buyHint()"
             >
-              Buy · −{{ store.config.hintCost }}{{ unit }}
+              Buy · −{{ store.hintCost }}{{ unit }}
             </button>
           </div>
+          <p v-if="store.hintCost < store.config.hintCost" class="mb-2 text-xs font-bold text-arcade-lime">
+            🏷️ Stuck discount: {{ Math.round((1 - store.hintCost / store.config.hintCost) * 100) }}% off
+          </p>
           <ul class="space-y-2 text-sm font-semibold">
+            <li v-for="(r, i) in reveals" :key="'x' + i" class="animate-pop rounded-xl bg-arcade-cyan/15 px-3 py-2 text-arcade-cyan">
+              🔍 {{ r }}
+            </li>
             <li v-for="(h, i) in hints" :key="i" class="animate-pop rounded-xl bg-arcade-yellow/15 px-3 py-2 text-arcade-yellow">
               💡 {{ h }}
             </li>
-            <li v-if="hints.length === 0" class="text-ink-400">
-              Stuck? Buy a math clue. It never shows the digits — and costs points.
+            <li v-if="hints.length === 0 && reveals.length === 0" class="text-ink-400">
+              Stuck? Buy a clue — math or position, never the digits. It gets cheaper the longer you guess.
             </li>
           </ul>
+        </div>
+        <div class="card p-4">
+          <p class="mb-2 font-display text-lg">💬 React</p>
+          <EmoteBar />
         </div>
       </aside>
 
@@ -187,36 +230,62 @@ const teammatesCracking = computed(() =>
               <span class="title-stroke text-arcade-lime">CRACKED!</span>
             </p>
             <p class="mt-2 font-display text-2xl text-arcade-yellow">+{{ board?.roundScore }} pts</p>
+            <p v-if="board?.assistedBy" class="mt-1 font-semibold text-arcade-cyan">
+              🤝 {{ store.players[board.assistedBy]?.name ?? 'A teammate' }} landed the final guess
+            </p>
             <p class="mt-2 text-ink-200">
               {{ teammatesCracking ? `${teammatesCracking} teammate(s) still cracking — cheer them on!` : 'Waiting for the round to wrap up…' }}
             </p>
           </div>
           <div v-else-if="myStatus === 'failed'" class="py-8 text-center">
             <p class="text-7xl">💀</p>
-            <p class="mt-2 font-display text-4xl text-arcade-red">
+            <p v-if="beaten" class="mt-2 font-display text-4xl text-arcade-red">BEATEN TO IT!</p>
+            <p v-else class="mt-2 font-display text-4xl text-arcade-red">
               OUT OF {{ store.config.mode === 'time' ? 'TIME' : 'TRIES' }}
             </p>
-            <p class="mt-2 text-ink-200">No points this round. Rally your team in chat!</p>
+            <p class="mt-2 text-ink-200">
+              {{ beaten ? `${store.players[store.finishOrder[0]]?.name} cracked the sudden-death code first.` : 'No points this round. Rally your team in chat!' }}
+            </p>
           </div>
           <template v-else>
             <p class="mb-5 text-center font-display text-xl text-ink-200">
-              Crack your
+              Crack {{ shared === 'team' ? 'your team’s' : shared === 'room' ? 'the' : 'your' }}
               <span class="text-arcade-yellow">{{ board?.codeLength ?? store.config.codeLength }}-digit</span>
               code
             </p>
-            <CodeInput
-              ref="inputRef"
-              :length="board?.codeLength ?? store.config.codeLength"
-              :locked-positions="board?.lockedPositions ?? []"
-              :locked-values="store.lockedValues"
-              :disabled="!store.canGuess && !store.guessInFlight"
-              :busy="store.guessInFlight"
-              @submit="onSubmit"
-            />
+            <div
+              v-if="store.kind === 'relay'"
+              class="mx-auto mb-4 w-fit rounded-2xl border-2 px-4 py-2 text-center font-display text-lg"
+              :class="store.myTurn ? 'animate-heartbeat border-arcade-lime text-arcade-lime' : 'border-ink-600 text-ink-300'"
+              role="status"
+            >
+              {{ store.myTurn ? '▶ YOUR TURN!' : `⏳ ${turnName ?? 'A teammate'}’s turn — talk it through!` }}
+            </div>
+            <div class="relative">
+              <CodeInput
+                ref="inputRef"
+                :length="board?.codeLength ?? store.config.codeLength"
+                :locked-positions="store.displayLocked"
+                :locked-values="store.lockedValues"
+                :disabled="!store.canGuess && !store.guessInFlight"
+                :busy="store.guessInFlight"
+                :scramble-seed="scrambleSeed"
+                :on-fire="onFire(board)"
+                @submit="onSubmit"
+              />
+              <div
+                v-if="frozenFor > 0"
+                class="frost absolute inset-0 z-10 flex flex-col items-center justify-center rounded-3xl"
+                role="alert"
+              >
+                <span class="animate-wiggle text-6xl">🧊</span>
+                <span class="font-display text-3xl text-white">FROZEN {{ frozenFor }}s</span>
+              </div>
+            </div>
           </template>
         </div>
 
-        <GuessHistory v-if="!store.isSpectator" :history="board?.history ?? []" />
+        <GuessHistory v-if="!store.isSpectator" :history="store.feed" :fogged="fogged" :shared="shared" />
       </section>
     </div>
   </div>

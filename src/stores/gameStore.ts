@@ -17,10 +17,15 @@
 import { defineStore } from 'pinia';
 import { markRaw } from 'vue';
 import {
-  BOOSTER_PICK_SECONDS,
+  BOOSTERS,
   DEFAULT_ROOM_CONFIG,
+  EMOTE_COOLDOWN_MS,
+  EMOTES,
+  VARIANTS,
   emptyStats,
   type BoosterType,
+  type Effect,
+  type RoundKind,
   type ChatMessage,
   type GameEvent,
   type GameNotification,
@@ -46,6 +51,7 @@ import { chatService, randomAlias } from '@/services/chat';
 import { sound as soundService, type SoundPlayer } from '@/services/SoundService';
 import { identifyPlayer, setTag, trackEvent } from '@/services/analytics';
 import { clearSession, loadSession, saveSession } from '@/services/session';
+import { recordGame, type XpResult } from '@/services/profile';
 
 /** Seconds of "3-2-1-GO" before a round's clock starts. */
 export const ROUND_COUNTDOWN_MS = 3500;
@@ -111,7 +117,18 @@ export function sanitizeConfig(c: RoomConfig): RoomConfig {
     // A hint can never cost the whole pool.
     hintCost: clamp(c.hintCost, 1, Math.max(1, pool - 1), mode === 'time' ? 60 : 3),
     lockCorrect: Boolean(c.lockCorrect),
+    variant: c.variant && c.variant in VARIANTS ? c.variant : 'classic',
+    // Boss Vault is co-op from start to finish: no race at the end.
+    suddenDeath: Boolean(c.suddenDeath) && c.variant !== 'bossVault',
   };
+}
+
+export interface FloatingEmote {
+  id: string;
+  playerId: string;
+  emoji: string;
+  /** Horizontal start position, % of the screen. */
+  x: number;
 }
 
 interface GameStoreState {
@@ -128,12 +145,23 @@ interface GameStoreState {
   roundStartedAt: number | null;
   finishOrder: string[];
   roundFolded: boolean;
+  effects: Record<string, Effect>;
   leaderboard: LeaderboardRow[];
   connecting: boolean;
   error: string | null;
   // UI state
   showBoosterModal: boolean;
   boosterDeadline: number | null;
+  /** The power-up cards dealt to us for this crack. */
+  boosterHand: BoosterType[];
+  /** Reactions currently flying across the screen. */
+  emotes: FloatingEmote[];
+  lastEmoteAt: number;
+  /** Rivals we already warned about being one digit away, this round. */
+  closeCallAlerts: Record<string, boolean>;
+  /** XP earned for the game that just ended (shown on the podium). */
+  xpResult: XpResult | null;
+  xpAwarded: boolean;
   guessInFlight: boolean;
   hintInFlight: boolean;
   /** Shared-clock "now", refreshed every tick; drives all countdowns. */
@@ -168,11 +196,18 @@ export const useGameStore = defineStore('game', {
     roundStartedAt: null,
     finishOrder: [],
     roundFolded: false,
+    effects: {},
     leaderboard: [],
     connecting: false,
     error: null,
     showBoosterModal: false,
     boosterDeadline: null,
+    boosterHand: [],
+    emotes: [],
+    lastEmoteAt: 0,
+    closeCallAlerts: {},
+    xpResult: null,
+    xpAwarded: false,
     guessInFlight: false,
     hintInFlight: false,
     nowMs: Date.now(),
@@ -201,6 +236,21 @@ export const useGameStore = defineStore('game', {
     playerList(state): Player[] {
       return Object.values(state.players);
     },
+    /** Everyone who plays (TV screens excluded). */
+    competitors(state): Player[] {
+      return Object.values(state.players).filter((p) => !p.spectator);
+    },
+    spectators(state): Player[] {
+      return Object.values(state.players).filter((p) => p.spectator);
+    },
+    /** This client is a TV screen. */
+    isTv(state): boolean {
+      return !!state.players[state.localPlayerId]?.spectator;
+    },
+    /** What the current round plays like. */
+    kind(state): RoundKind {
+      return engine.roundKind(state.config, state.round);
+    },
     activeTeams(state): Team[] {
       return engine
         .activeTeamIds(state.config)
@@ -208,7 +258,7 @@ export const useGameStore = defineStore('game', {
     },
     playersByTeam(state) {
       return (teamId: TeamId): Player[] =>
-        Object.values(state.players).filter((p) => p.teamId === teamId);
+        Object.values(state.players).filter((p) => p.teamId === teamId && !p.spectator);
     },
     localTeamId(state): TeamId | undefined {
       return state.players[state.localPlayerId]?.teamId;
@@ -234,6 +284,52 @@ export const useGameStore = defineStore('game', {
     isSpectator(state): boolean {
       return state.phase === 'playing' && !state.boards[state.localPlayerId];
     },
+    /** Relay: whose turn it is on our team (null outside Relay). */
+    relayTurnId(): string | null {
+      if (this.kind !== 'relay' || !this.localTeamId) return null;
+      return engine.relayTurn(this, this.localTeamId);
+    },
+    myTurn(): boolean {
+      return this.kind !== 'relay' || this.relayTurnId === this.localPlayerId;
+    },
+    frozenUntil(state): number {
+      return engine.effectUntil(state.effects, this.localTeamId, 'freeze', state.nowMs);
+    },
+    fogUntil(state): number {
+      return engine.effectUntil(state.effects, this.localTeamId, 'fog', state.nowMs);
+    },
+    scrambleUntil(state): number {
+      return engine.effectUntil(state.effects, this.localTeamId, 'scramble', state.nowMs);
+    },
+    /** Effects on a team right now, for badges. */
+    teamEffects(state) {
+      return (teamId: TeamId) => ({
+        frozen: engine.effectUntil(state.effects, teamId, 'freeze', state.nowMs) > 0,
+        fogged: engine.effectUntil(state.effects, teamId, 'fog', state.nowMs) > 0,
+        scrambled: engine.effectUntil(state.effects, teamId, 'scramble', state.nowMs) > 0,
+        shield: !!engine.unusedEffect(state.effects, teamId, 'shield'),
+        doubleDown: !!engine.unusedEffect(state.effects, teamId, 'doubleDown'),
+      });
+    },
+    /** Current hint price: drops the longer you've been guessing. */
+    hintCost(state): number {
+      return engine.hintCostFor(state.config, state.boards[state.localPlayerId]?.attemptsUsed ?? 0);
+    },
+    /** Guesses to show: your own, or everyone's on a shared code. */
+    feed(state): (GuessResult & { by?: string })[] {
+      const kind = engine.roundKind(state.config, state.round);
+      if (kind === 'relay' || kind === 'boss') return engine.sharedFeed(state, state.localPlayerId, kind);
+      return state.boards[state.localPlayerId]?.history ?? [];
+    },
+    /** Locked slots to show (a shared code shares its locks). */
+    displayLocked(state): number[] {
+      const kind = engine.roundKind(state.config, state.round);
+      if (kind === 'relay' || kind === 'boss') return engine.sharedLocks(state, state.localPlayerId, kind);
+      return state.boards[state.localPlayerId]?.lockedPositions ?? [];
+    },
+    awards(): engine.Award[] {
+      return engine.computeAwards(this.playerList);
+    },
     /** Ms until the round clock starts (pre-round countdown), else 0. */
     countdownMs(state): number {
       if (state.phase !== 'playing' || state.roundStartedAt == null) return 0;
@@ -247,10 +343,15 @@ export const useGameStore = defineStore('game', {
         b.status === 'cracking' &&
         this.countdownMs === 0 &&
         this.remaining > 0 &&
-        !this.guessInFlight
+        !this.guessInFlight &&
+        this.myTurn &&
+        this.frozenUntil <= this.nowMs
       );
     },
     lockedValues(): Record<number, number> {
+      if (this.kind === 'relay' || this.kind === 'boss') {
+        return engine.sharedLockedValues(this, this.localPlayerId, this.kind);
+      }
       return engine.lockedValues(this.localBoard);
     },
   },
@@ -372,7 +473,7 @@ export const useGameStore = defineStore('game', {
     async joinRoom(
       playerName: string,
       roomCode: string,
-      opts: { playerId?: string; timeoutMs?: number } = {},
+      opts: { playerId?: string; timeoutMs?: number; spectator?: boolean } = {},
     ): Promise<void> {
       this.connecting = true;
       this.error = null;
@@ -388,11 +489,12 @@ export const useGameStore = defineStore('game', {
           connected: true,
           totalScore: 0,
           stats: emptyStats(),
+          ...(opts.spectator ? { spectator: true } : {}),
         };
         this.players = { [player.id]: player };
 
         identifyPlayer(player.id, player.name);
-        setTag('role', 'player');
+        setTag('role', opts.spectator ? 'tv' : 'player');
         setTag('roomCode', this.roomCode);
         trackEvent('room_joined');
 
@@ -416,7 +518,9 @@ export const useGameStore = defineStore('game', {
           if (timer) clearTimeout(timer);
           rt.joinWaiter = null;
         }
-        saveSession({ playerId: this.localPlayerId, roomCode: this.roomCode, name: playerName });
+        if (!opts.spectator) {
+          saveSession({ playerId: this.localPlayerId, roomCode: this.roomCode, name: playerName });
+        }
       } catch (err) {
         this.error = (err as Error).message;
         await this.leaveRoom();
@@ -483,6 +587,7 @@ export const useGameStore = defineStore('game', {
         roundStartedAt: this.roundStartedAt,
         finishOrder: this.finishOrder,
         roundFolded: this.roundFolded,
+        effects: this.effects,
       };
     },
 
@@ -517,10 +622,19 @@ export const useGameStore = defineStore('game', {
       this.roundStartedAt = merged.roundStartedAt;
       this.finishOrder = merged.finishOrder;
       this.roundFolded = merged.roundFolded;
+      this.effects = merged.effects ?? {};
 
       if (this.phase !== 'playing' || this.round !== prevRound) {
         this.showBoosterModal = false;
         this.boosterDeadline = null;
+        this.boosterHand = [];
+      }
+      if (this.round !== prevRound || prevPhase !== this.phase) this.closeCallAlerts = {};
+      if (this.phase === 'lobby') {
+        // Rematch: back to the lobby with a clean slate.
+        this.leaderboard = [];
+        this.xpResult = null;
+        this.xpAwarded = false;
       }
       if (this.phase === 'playing' && (prevPhase !== 'playing' || prevRound !== this.round)) {
         this.deps.sound.play('countdown');
@@ -541,8 +655,11 @@ export const useGameStore = defineStore('game', {
         p.totalScore = 0;
         p.stats = emptyStats();
       }
+      this.xpAwarded = false;
+      this.xpResult = null;
 
       setTag('mode', this.config.mode);
+      setTag('variant', this.config.variant);
       setTag('teams', String(this.config.teamCount));
       setTag('rounds', String(this.config.rounds));
       trackEvent('game_started');
@@ -559,14 +676,19 @@ export const useGameStore = defineStore('game', {
     async beginRound(): Promise<void> {
       if (!this.isHost) return;
       const round = this.round;
-      const players = Object.values(this.players).filter((p) => p.connected);
+      const kind = engine.roundKind(this.config, round);
+      const codeLength = engine.roundCodeLength(this.config, kind);
+      const players = Object.values(this.players).filter((p) => p.connected && !p.spectator);
       try {
+        // One request per code: solo codes go one per player, shared codes
+        // (Relay teams, Boss Vault, sudden death) one per group.
         await Promise.all(
-          players.map((p) =>
+          engine.codeGroups(players, kind).map((ids) =>
             this.deps.api.createCode({
               roomCode: this.roomCode,
-              playerId: p.id,
-              codeLength: this.config.codeLength,
+              playerId: ids[0],
+              ...(ids.length > 1 ? { playerIds: ids } : {}),
+              codeLength,
               hardMode: this.config.hardMode,
               round,
               lockCorrect: this.config.lockCorrect,
@@ -578,8 +700,11 @@ export const useGameStore = defineStore('game', {
         throw err;
       }
       const boards: Record<string, PlayerBoard> = {};
-      for (const p of players) boards[p.id] = engine.emptyBoard(p.id, this.config.codeLength);
+      for (const p of players) boards[p.id] = engine.emptyBoard(p.id, codeLength);
       this.boards = boards;
+      this.teamPools = engine.roundPools(this.config, kind, this.teamPools);
+      this.effects = {};
+      this.closeCallAlerts = {};
       this.ledger = {};
       this.finishOrder = [];
       this.roundFolded = false;
@@ -624,7 +749,8 @@ export const useGameStore = defineStore('game', {
       this.boosterDeadline = null;
       this.leaderboard = engine.buildLeaderboard(this);
       trackEvent('game_finished');
-      this.deps.sound.play(this.winnerIsLocalTeam(this.leaderboard) ? 'victory' : 'defeat');
+      this.deps.sound.play(this.isTv || this.winnerIsLocalTeam(this.leaderboard) ? 'victory' : 'defeat');
+      this.awardXp();
       if (this.isHost) {
         await this.send(
           this.event('gameFinished', {
@@ -668,6 +794,48 @@ export const useGameStore = defineStore('game', {
       await this.endRound();
     },
 
+    /** Bank XP for the game that just ended (once per game, players only). */
+    awardXp(): void {
+      const me = this.players[this.localPlayerId];
+      if (this.xpAwarded || !me || me.spectator) return;
+      this.xpAwarded = true;
+      this.xpResult = recordGame({
+        won: this.winnerIsLocalTeam(this.leaderboard),
+        roundsSolved: me.stats.roundsSolved,
+        awards: this.awards.filter((a) => a.playerId === me.id).length,
+        name: me.name,
+      });
+    },
+
+    /** Host: same room, same teams, fresh scores — straight back to the lobby. */
+    async rematch(): Promise<void> {
+      if (!this.isHost || this.phase !== 'finished') return;
+      for (const [id, p] of Object.entries(this.players)) {
+        if (!p.connected) {
+          delete this.players[id];
+          continue;
+        }
+        p.totalScore = 0;
+        p.stats = emptyStats();
+      }
+      engine.rebuildMembers(this.teams, this.players);
+      this.phase = 'lobby';
+      this.round = 1;
+      this.boards = {};
+      this.ledger = {};
+      this.effects = {};
+      this.teamPools = {};
+      this.finishOrder = [];
+      this.roundFolded = false;
+      this.roundStartedAt = null;
+      this.leaderboard = [];
+      this.xpResult = null;
+      this.xpAwarded = false;
+      trackEvent('rematch');
+      this.deps.sound.play('go');
+      await this.syncState();
+    },
+
     winnerIsLocalTeam(lb: LeaderboardRow[]): boolean {
       const me = this.players[this.localPlayerId];
       return lb.length > 0 && me != null && lb[0].teamId === me.teamId;
@@ -700,7 +868,16 @@ export const useGameStore = defineStore('game', {
           void this.send(this.event('playerFailed', { playerId: id, round: this.round, rev: b.rev }));
         }
       }
-      if (this.isHost && engine.isRoundComplete(this.snapshot(), now)) void this.endRound();
+      if (!this.isHost) return;
+      if (engine.isRoundComplete(this.snapshot(), now)) {
+        void this.endRound();
+        return;
+      }
+      // Sudden death: once someone has cracked it, don't wait long on the rest.
+      if (this.kind === 'suddenDeath') {
+        const winner = this.boards[this.finishOrder[0] ?? ''];
+        if (winner?.solvedAt != null && now - winner.solvedAt > 5000) void this.forceEndRound();
+      }
     },
 
     // ---------- Guessing ----------
@@ -725,7 +902,7 @@ export const useGameStore = defineStore('game', {
           playerId: me,
           round,
           guess,
-          lockedPositions: board.lockedPositions,
+          lockedPositions: this.displayLocked,
           attemptNumber: board.attemptsUsed + 1,
         });
 
@@ -736,12 +913,24 @@ export const useGameStore = defineStore('game', {
         if (board.status !== 'cracking') return null;
 
         const prevLocked = board.lockedPositions.length;
-        board.history.push(result);
-        board.attemptsUsed = Math.max(board.attemptsUsed + 1, result.attemptNumber);
-        board.lockedPositions = result.lockedPositions;
+        const prevStreak = board.streak;
+        result.by = me;
+        result.at = this.serverNow();
+        engine.recordGuess(board, result);
         board.rev += 1;
         if (this.config.lockCorrect && result.lockedPositions.length > prevLocked) {
           this.deps.sound.play('lockIn');
+        }
+        if (board.streak >= 2 && board.streak > prevStreak && !result.solved) {
+          this.deps.sound.play('streak');
+          this.pushNotification({
+            kind: 'info',
+            title: `ON FIRE ×${board.streak}`,
+            message: 'Every improving guess in a row adds bonus points to your crack.',
+            icon: '🔥',
+            color: 'yellow',
+            banner: false,
+          });
         }
 
         let delta: PoolDelta | undefined;
@@ -804,20 +993,69 @@ export const useGameStore = defineStore('game', {
       const player = this.players[me];
       if (!board || !player || board.status !== 'cracking') return;
       const now = this.serverNow();
+      const kind = this.kind;
+      const remaining = engine.teamRemaining(this, player.teamId, now);
       board.status = 'solved';
       board.solvedAt = now;
-      board.boosterPending = true;
       if (!this.finishOrder.includes(me)) this.finishOrder.push(me);
+      const rank = this.finishOrder.indexOf(me) + 1;
+
+      // A waiting Double Down doubles this crack and is used up.
+      const effects: Effect[] = [];
+      const dd = engine.dealsPowerUps(kind) ? engine.unusedEffect(this.effects, player.teamId, 'doubleDown') : undefined;
+      if (dd) {
+        const used: Effect = { id: engine.uid(), kind: 'consume', teamId: player.teamId, actorId: me, ref: dd.id };
+        engine.addEffects(this.effects, [used]);
+        effects.push(used);
+      }
+      board.clutch = remaining < engine.CLUTCH[this.config.mode];
       board.roundScore = engine.computeRoundScore({
-        finishRank: this.finishOrder.indexOf(me) + 1,
-        remaining: engine.teamRemaining(this, player.teamId, now),
+        finishRank: rank,
+        remaining,
         mode: this.config.mode,
         hintsUsed: board.hintsUsed.length,
+        streak: board.streak,
+        double: !!dd,
+        suddenDeathWinner: kind === 'suddenDeath' && rank === 1,
       });
+
+      if (engine.dealsPowerUps(kind)) {
+        const teammatesCracking =
+          kind === 'classic' &&
+          this.playersByTeam(player.teamId).some((p) => p.id !== me && this.boards[p.id]?.status === 'cracking');
+        this.boosterHand = engine.drawHand(Math.random, {
+          hasCrackingTeammate: teammatesCracking,
+          allowResize: engine.codeSharing(kind) === 'solo',
+          blitz: this.config.variant === 'blitz',
+        });
+        board.boosterPending = true;
+        this.showBoosterModal = true;
+        this.boosterDeadline = now + engine.pickSeconds(this.config) * 1000;
+      } else {
+        board.boosterPending = false;
+      }
       board.rev += 1;
-      this.showBoosterModal = true;
-      this.boosterDeadline = now + BOOSTER_PICK_SECONDS * 1000;
       this.deps.sound.play('win');
+      if (dd) {
+        this.pushNotification({
+          kind: 'boost',
+          title: 'DOUBLE DOWN!',
+          message: `Your crack scored double: +${board.roundScore}.`,
+          icon: '✖️2',
+          color: 'yellow',
+          banner: true,
+        });
+      }
+      if (kind === 'suddenDeath' && rank === 1) {
+        this.pushNotification({
+          kind: 'solved',
+          title: 'SUDDEN DEATH WINNER!',
+          message: `First to crack it: +${board.roundScore} points!`,
+          icon: '⚔️',
+          color: 'yellow',
+          banner: true,
+        });
+      }
       trackEvent('code_solved');
       void this.send(
         this.event('playerSolved', {
@@ -826,6 +1064,66 @@ export const useGameStore = defineStore('game', {
           roundScore: board.roundScore,
           solvedAt: now,
           rev: board.rev,
+          effects,
+        }),
+      );
+    },
+
+    /**
+     * Someone sharing our code cracked it. Relay / Boss Vault: we cracked it
+     * with them (same score, no power-up pick). Sudden death: we were beaten.
+     */
+    onSharedSolve(solverId: string, roundScore: number, solvedAt: number): void {
+      const me = this.localPlayerId;
+      const board = this.boards[me];
+      const solver = this.players[solverId];
+      const mine = this.players[me];
+      if (!board || !solver || !mine || board.status !== 'cracking' || solverId === me) return;
+      const kind = this.kind;
+      const shares =
+        (kind === 'relay' && solver.teamId === mine.teamId) || kind === 'boss' || kind === 'suddenDeath';
+      if (!shares) return;
+
+      if (kind === 'suddenDeath') {
+        board.status = 'failed';
+        board.roundScore = 0;
+        board.rev += 1;
+        this.deps.sound.play('lose');
+        this.pushNotification({
+          kind: 'failed',
+          title: 'BEATEN TO IT!',
+          message: `${solver.name} cracked the sudden-death code first.`,
+          icon: '⚔️',
+          color: 'red',
+          banner: true,
+        });
+        void this.send(this.event('playerFailed', { playerId: me, round: this.round, rev: board.rev }));
+        return;
+      }
+
+      board.status = 'solved';
+      board.solvedAt = solvedAt;
+      board.roundScore = roundScore;
+      board.assistedBy = solverId;
+      board.boosterPending = false;
+      board.rev += 1;
+      this.deps.sound.play('win');
+      this.pushNotification({
+        kind: 'solved',
+        title: kind === 'boss' ? 'BOSS VAULT CRACKED!' : 'YOUR TEAM CRACKED IT!',
+        message: `${solver.name} landed the final guess. +${roundScore} for you too!`,
+        icon: kind === 'boss' ? '🐉' : '🤝',
+        color: 'green',
+        banner: true,
+      });
+      void this.send(
+        this.event('playerSolved', {
+          playerId: me,
+          round: this.round,
+          roundScore,
+          solvedAt,
+          rev: board.rev,
+          assistedBy: solverId,
         }),
       );
     },
@@ -839,11 +1137,12 @@ export const useGameStore = defineStore('game', {
       const tid = this.localTeamId;
       if (!board || board.status !== 'cracking' || !tid || this.phase !== 'playing') return null;
       this.nowMs = this.serverNow();
-      if (this.remaining <= this.config.hintCost) {
+      const cost = this.hintCost;
+      if (this.remaining <= cost) {
         this.pushNotification({
           kind: 'info',
           title: 'NOT ENOUGH IN THE POOL',
-          message: `A hint costs ${this.config.hintCost}${this.config.mode === 'time' ? 's' : ' tries'}.`,
+          message: `A hint costs ${cost}${this.config.mode === 'time' ? 's' : ' tries'}.`,
           icon: '🪙',
           color: 'yellow',
           banner: false,
@@ -853,14 +1152,19 @@ export const useGameStore = defineStore('game', {
       const round = this.round;
       this.hintInFlight = true;
       try {
-        const hint = await this.deps.api.hint({ roomCode: this.roomCode, playerId: me, round });
+        const hint = await this.deps.api.hint({
+          roomCode: this.roomCode,
+          playerId: me,
+          round,
+          previous: [...board.hintsUsed],
+        });
         const b = this.boards[me];
         if (!b || round !== this.round || this.phase !== 'playing' || b.status !== 'cracking') return null;
         b.hintsUsed.push(hint);
         b.rev += 1;
-        const delta = engine.makeDelta(tid, -this.config.hintCost, 'hint', me);
+        const delta = engine.makeDelta(tid, -cost, 'hint', me);
         engine.applyDelta(this.ledger, delta);
-        this.flashPool(tid, -this.config.hintCost);
+        this.flashPool(tid, -cost);
         this.deps.sound.play('hint');
         trackEvent('hint_purchased');
         void this.send(
@@ -882,73 +1186,145 @@ export const useGameStore = defineStore('game', {
       const me = this.players[this.localPlayerId];
       const board = this.boards[this.localPlayerId];
       if (!this.showBoosterModal || !me || !board || !board.boosterPending) return;
+      // Only cards from the dealt hand (an empty hand means an older flow).
+      if (this.boosterHand.length && !this.boosterHand.includes(type)) return;
       this.showBoosterModal = false;
       this.boosterDeadline = null;
+      this.boosterHand = [];
 
-      const deltas = engine.boosterDeltas(type, this.config, me);
-      for (const d of deltas) engine.applyDelta(this.ledger, d);
+      const now = this.serverNow();
+      const play = engine.playBooster(this.snapshot(), me, type, now);
+      for (const d of play.deltas) engine.applyDelta(this.ledger, d);
+      engine.addEffects(this.effects, play.effects);
       board.boosterPending = false;
+      if (engine.isAttack(type)) board.attacks = (board.attacks ?? 0) + 1;
       board.rev += 1;
-
-      const step = BOOST_STEP[this.config.mode];
-      const unit = this.config.mode === 'time' ? 's' : ' tries';
-      switch (type) {
-        case 'teamBoost':
-          this.flashPool(me.teamId, +step);
-          this.pushNotification({
-            kind: 'boost',
-            title: 'TEAM BOOST!',
-            message: `+${step}${unit} to your team.`,
-            icon: '⚡',
-            color: 'green',
-            banner: true,
-          });
-          this.deps.sound.play('powerup');
-          break;
-        case 'sabotage':
-          this.pushNotification({
-            kind: 'sabotage',
-            title: 'SABOTAGE DEPLOYED',
-            message: `−${step}${unit} from every enemy team.`,
-            icon: '💣',
-            color: 'red',
-            banner: true,
-          });
-          this.deps.sound.play('sabotage');
-          break;
-        case 'difficultyUp':
-          this.pushNotification({
-            kind: 'difficultyUp',
-            title: 'CODES SCRAMBLED',
-            message: 'Every enemy code still in play just grew a digit.',
-            icon: '🔥',
-            color: 'magenta',
-            banner: true,
-          });
-          this.deps.sound.play('sabotage');
-          break;
-        case 'mercy':
-          this.deps.sound.play('powerup');
-          break;
-      }
+      this.announceOwnBooster(type, play);
       trackEvent(`booster_${type}`);
 
       // Targets are computed BEFORE we broadcast so everyone uses the same
       // board statuses; our own code may be one of them (Mercy on self).
-      const targets = engine.resizeTargets(this, this.localPlayerId, type, targetPlayerId);
+      const targets = engine.resizeTargets(this, this.localPlayerId, type, targetPlayerId, play.blocked);
       await this.send(
         this.event('boosterChosen', {
           playerId: this.localPlayerId,
           round: this.round,
           booster: type,
           targetPlayerId,
-          deltas,
+          deltas: play.deltas,
           rev: board.rev,
           auto,
+          effects: play.effects,
+          blocked: play.blocked,
         }),
       );
       for (const t of targets) if (t.playerId === this.localPlayerId) this.queueResize(t.delta);
       this.evaluateRound();
+    },
+
+    /** AFK on the power-up screen: play the first card that needs no target. */
+    autoPickBooster(): void {
+      const me = this.players[this.localPlayerId];
+      const hand = this.boosterHand.length ? this.boosterHand : (['teamBoost'] as BoosterType[]);
+      const pick = hand.find((t) => !BOOSTERS[t].needsTeammate) ?? hand[0];
+      const target = BOOSTERS[pick].needsTeammate && me
+        ? this.playersByTeam(me.teamId).find((p) => p.id !== me.id && this.boards[p.id]?.status === 'cracking')?.id
+        : undefined;
+      void this.chooseBooster(pick, target, true);
+    },
+
+    /** Feedback for the power-up WE just played. */
+    announceOwnBooster(type: BoosterType, play: engine.BoosterPlay): void {
+      const me = this.players[this.localPlayerId];
+      if (!me) return;
+      const unit = this.config.mode === 'time' ? 's' : ' tries';
+      const b = BOOSTERS[type];
+      const blockedNote = play.blocked.length
+        ? ` ${play.blocked.length === 1 ? 'A shield' : `${play.blocked.length} shields`} soaked part of it!`
+        : '';
+      const n = (message: string, color: GameNotification['color'], kind: GameNotification['kind'] = 'info') =>
+        this.pushNotification({ kind, title: b.label.toUpperCase() + '!', message: message + blockedNote, icon: b.icon, color, banner: true });
+      switch (type) {
+        case 'teamBoost':
+          this.flashPool(me.teamId, BOOST_STEP[this.config.mode]);
+          n(`+${BOOST_STEP[this.config.mode]}${unit} to your team.`, 'green', 'boost');
+          this.deps.sound.play('powerup');
+          break;
+        case 'sabotage':
+          n(`−${BOOST_STEP[this.config.mode]}${unit} from every enemy team.`, 'red', 'sabotage');
+          this.deps.sound.play('sabotage');
+          break;
+        case 'difficultyUp':
+          n('Every enemy code still in play just grew a digit.', 'magenta', 'difficultyUp');
+          this.deps.sound.play('sabotage');
+          break;
+        case 'freeze':
+          n('Enemy keypads are frozen solid for 8 seconds.', 'cyan', 'sabotage');
+          this.deps.sound.play('freeze');
+          break;
+        case 'fog':
+          n('Enemies can’t see their clues for 12 seconds.', 'magenta', 'sabotage');
+          this.deps.sound.play('whoosh');
+          break;
+        case 'scramble':
+          n('Enemy keypads are scrambled for 15 seconds.', 'magenta', 'sabotage');
+          this.deps.sound.play('sabotage');
+          break;
+        case 'steal': {
+          const gain = play.deltas.find((d) => d.teamId === me.teamId)?.delta ?? 0;
+          if (gain) this.flashPool(me.teamId, gain);
+          n(gain ? `You swiped ${gain}${unit} from the leaders.` : 'Nothing to steal this time.', 'yellow', 'boost');
+          this.deps.sound.play('steal');
+          break;
+        }
+        case 'shield':
+          n('Your team is protected from the next attack.', 'cyan', 'boost');
+          this.deps.sound.play('shield');
+          break;
+        case 'doubleDown':
+          n('Your team’s next crack scores double.', 'yellow', 'boost');
+          this.deps.sound.play('powerup');
+          break;
+        case 'mercy':
+        case 'xray':
+          this.deps.sound.play('powerup');
+          break;
+      }
+    },
+
+    /** A teammate played X-Ray on us: ask the server for one digit. */
+    async receiveXray(actorId: string): Promise<void> {
+      const me = this.localPlayerId;
+      const board = this.boards[me];
+      if (!board || board.status !== 'cracking') return;
+      const round = this.round;
+      const revealed = board.reveals
+        .map((r) => /slot (\d+)/i.exec(r)?.[1])
+        .filter((x): x is string => !!x)
+        .map((x) => Number(x) - 1);
+      try {
+        const { hint } = await this.deps.api.xray({
+          roomCode: this.roomCode,
+          playerId: me,
+          round,
+          known: [...new Set([...this.displayLocked, ...revealed])],
+        });
+        const b = this.boards[me];
+        if (!b || round !== this.round || b.status !== 'cracking') return;
+        b.reveals.push(hint);
+        b.rev += 1;
+        this.deps.sound.play('hint');
+        this.pushNotification({
+          kind: 'hint',
+          title: 'X-RAY!',
+          message: `${this.players[actorId]?.name ?? 'A teammate'} scanned your code. ${hint}`,
+          icon: '🔍',
+          color: 'cyan',
+          banner: true,
+        });
+      } catch {
+        /* the reveal is a bonus; ignore failures */
+      }
     },
 
     /**
@@ -1059,7 +1435,8 @@ export const useGameStore = defineStore('game', {
           this.phase = 'finished';
           this.leaderboard = e.payload.leaderboard;
           this.showBoosterModal = false;
-          this.deps.sound.play(this.winnerIsLocalTeam(this.leaderboard) ? 'victory' : 'defeat');
+          this.deps.sound.play(this.isTv || this.winnerIsLocalTeam(this.leaderboard) ? 'victory' : 'defeat');
+          this.awardXp();
           break;
 
         case 'playerJoined': {
@@ -1106,10 +1483,9 @@ export const useGameStore = defineStore('game', {
           const b = this.boards[e.payload.playerId];
           const r = e.payload.result;
           if (b && r.attemptNumber > b.attemptsUsed) {
-            b.history.push(r);
-            b.attemptsUsed = r.attemptNumber;
-            b.lockedPositions = r.lockedPositions;
+            engine.recordGuess(b, { ...r, by: r.by ?? e.payload.playerId, at: r.at ?? e.ts });
             b.rev = Math.max(b.rev, e.payload.rev);
+            this.warnCloseCall(e.payload.playerId);
           }
           break;
         }
@@ -1117,18 +1493,23 @@ export const useGameStore = defineStore('game', {
         case 'playerSolved': {
           if (!roundOk(e.payload.round)) break;
           const { playerId, roundScore, solvedAt, rev } = e.payload;
+          const assistedBy = e.payload.assistedBy ?? null;
+          engine.addEffects(this.effects, e.payload.effects);
           const b = this.boards[playerId];
           if (b && b.rev <= rev) {
             b.status = 'solved';
             b.roundScore = roundScore;
             b.solvedAt = solvedAt;
-            b.boosterPending = true;
+            b.boosterPending = !assistedBy && engine.dealsPowerUps(this.kind);
+            b.assistedBy = assistedBy;
             b.rev = rev;
           }
+          if (assistedBy) break; // a passenger on a shared code: already announced
           if (!this.finishOrder.includes(playerId)) this.finishOrder.push(playerId);
+          this.onSharedSolve(playerId, roundScore, solvedAt);
           const p = this.players[playerId];
           const me = this.players[this.localPlayerId];
-          if (p && me) {
+          if (p && me && (this.kind === 'classic' || (this.kind === 'relay' && p.teamId !== me.teamId))) {
             const sameTeam = p.teamId === me.teamId;
             this.deps.sound.play(sameTeam ? 'teamSolved' : 'rivalSolved');
             this.pushNotification({
@@ -1181,17 +1562,25 @@ export const useGameStore = defineStore('game', {
         case 'boosterChosen': {
           if (!roundOk(e.payload.round)) break;
           const { playerId: actorId, booster, targetPlayerId, deltas, rev } = e.payload;
+          const blocked = e.payload.blocked ?? [];
           for (const d of deltas) engine.applyDelta(this.ledger, d);
+          engine.addEffects(this.effects, e.payload.effects);
           const ab = this.boards[actorId];
           if (ab) {
             ab.boosterPending = false;
+            if (engine.isAttack(booster)) ab.attacks = (ab.attacks ?? 0) + 1;
             ab.rev = Math.max(ab.rev, rev);
           }
-          const targets = engine.resizeTargets(this, actorId, booster, targetPlayerId);
+          const targets = engine.resizeTargets(this, actorId, booster, targetPlayerId, blocked);
           for (const t of targets) if (t.playerId === this.localPlayerId) this.queueResize(t.delta);
-          this.notifyBooster(actorId, booster, targetPlayerId);
+          if (booster === 'xray' && targetPlayerId === this.localPlayerId) void this.receiveXray(actorId);
+          this.notifyBooster(actorId, booster, targetPlayerId, deltas, blocked);
           break;
         }
+
+        case 'emote':
+          this.pushEmote(e.payload.playerId, e.payload.emoji);
+          break;
 
         case 'codeResized': {
           if (!roundOk(e.payload.round)) break;
@@ -1230,10 +1619,28 @@ export const useGameStore = defineStore('game', {
     },
 
     /** Raise a notification for someone else's booster, relative to us. */
-    notifyBooster(actorId: string, booster: BoosterType, targetPlayerId: string | undefined): void {
+    notifyBooster(
+      actorId: string,
+      booster: BoosterType,
+      targetPlayerId: string | undefined,
+      deltas: PoolDelta[] = [],
+      blocked: TeamId[] = [],
+    ): void {
       const me = this.players[this.localPlayerId];
       const actor = this.players[actorId];
-      if (!me || !actor) return;
+      if (!me || !actor || me.spectator) return;
+      if (blocked.includes(me.teamId)) {
+        this.pushNotification({
+          kind: 'boost',
+          title: 'SHIELD BLOCKED IT!',
+          message: `Your shield soaked ${actor.name}'s ${BOOSTERS[booster].label}.`,
+          icon: '🛡️',
+          color: 'cyan',
+          banner: true,
+        });
+        this.deps.sound.play('shield');
+        return;
+      }
       const sameTeam = actor.teamId === me.teamId;
       const step = BOOST_STEP[this.config.mode];
       const unit = this.config.mode === 'time' ? 's' : ' tries';
@@ -1297,7 +1704,106 @@ export const useGameStore = defineStore('game', {
           }
           break;
         }
+        case 'freeze':
+        case 'fog':
+        case 'scramble': {
+          if (sameTeam) break;
+          const text = {
+            freeze: { title: 'FROZEN!', message: `${actorTeam} froze your keypad for 8s!`, icon: '🧊', sound: 'freeze' },
+            fog: { title: 'FOGGED!', message: `${actorTeam} hid your clues for 12s!`, icon: '🌫️', sound: 'hit' },
+            scramble: { title: 'SCRAMBLED!', message: `${actorTeam} shuffled your keypad for 15s!`, icon: '🔀', sound: 'hit' },
+          }[booster];
+          this.pushNotification({ kind: 'sabotage', title: text.title, message: text.message, icon: text.icon, color: 'magenta', banner: true });
+          this.deps.sound.play(text.sound as 'freeze' | 'hit');
+          break;
+        }
+        case 'steal': {
+          const lost = deltas.find((d) => d.teamId === me.teamId && d.delta < 0);
+          const gained = deltas.find((d) => d.teamId === me.teamId && d.delta > 0);
+          if (lost) {
+            this.flashPool(me.teamId, lost.delta);
+            this.pushNotification({
+              kind: 'sabotage',
+              title: 'STOLEN!',
+              message: `${actorTeam} swiped ${-lost.delta}${unit} from your team!`,
+              icon: '🦹',
+              color: 'red',
+              banner: true,
+            });
+            this.deps.sound.play('steal');
+          } else if (gained) {
+            this.flashPool(me.teamId, gained.delta);
+            this.pushNotification({
+              kind: 'boost',
+              title: 'HEIST!',
+              message: `${actor.name} stole ${gained.delta}${unit} for your team.`,
+              icon: '🦹',
+              color: 'green',
+              banner: false,
+            });
+            this.deps.sound.play('steal');
+          }
+          break;
+        }
+        case 'shield':
+          if (sameTeam) {
+            this.pushNotification({ kind: 'boost', title: 'SHIELD UP!', message: `${actor.name} shielded your team from the next attack.`, icon: '🛡️', color: 'cyan', banner: false });
+            this.deps.sound.play('shield');
+          }
+          break;
+        case 'doubleDown':
+          if (sameTeam) {
+            this.pushNotification({ kind: 'boost', title: 'DOUBLE DOWN!', message: `${actor.name} set it up: your team's next crack scores double.`, icon: '✖️2', color: 'yellow', banner: false });
+            this.deps.sound.play('powerup');
+          }
+          break;
+        case 'xray':
+          break; // the target hears about it in receiveXray
       }
+    },
+
+    /** Warn when a rival is one digit away from cracking (once per rival per round). */
+    warnCloseCall(playerId: string): void {
+      const me = this.players[this.localPlayerId];
+      const p = this.players[playerId];
+      const b = this.boards[playerId];
+      if (!me || !p || !b || b.status !== 'cracking' || this.closeCallAlerts[playerId]) return;
+      if (p.teamId === me.teamId || this.kind === 'boss') return;
+      if (b.bestCorrect < b.codeLength - 1 || b.codeLength < 3) return;
+      this.closeCallAlerts[playerId] = true;
+      this.pushNotification({
+        kind: 'info',
+        title: 'CLOSE CALL!',
+        message: `${p.name} is one digit away from cracking it!`,
+        icon: '⚠️',
+        color: 'red',
+        banner: false,
+      });
+      this.deps.sound.play('alarm');
+    },
+
+    // ---------- Emotes ----------
+
+    /** Fling a reaction across everyone's screen. */
+    async sendEmote(emoji: string): Promise<void> {
+      if (!this.roomCode || !this.localPlayerId) return;
+      if (!(EMOTES as readonly string[]).includes(emoji)) return;
+      const now = Date.now();
+      if (now - this.lastEmoteAt < EMOTE_COOLDOWN_MS) return;
+      this.lastEmoteAt = now;
+      this.pushEmote(this.localPlayerId, emoji);
+      await this.send(this.event('emote', { playerId: this.localPlayerId, emoji }));
+    },
+
+    pushEmote(playerId: string, emoji: string): void {
+      if (!(EMOTES as readonly string[]).includes(emoji)) return;
+      const e: FloatingEmote = { id: engine.uid(), playerId, emoji, x: 8 + Math.random() * 84 };
+      this.emotes.push(e);
+      if (this.emotes.length > 24) this.emotes = this.emotes.slice(-24);
+      this.deps.sound.play('emote');
+      this.later(() => {
+        this.emotes = this.emotes.filter((x) => x.id !== e.id);
+      }, 2600);
     },
 
     // ---------- Chat (global channel, available everywhere) ----------
@@ -1361,7 +1867,7 @@ export const useGameStore = defineStore('game', {
         this.nowMs >= this.boosterDeadline
       ) {
         // AFK on the booster screen: auto-pick so the round isn't held up.
-        void this.chooseBooster('teamBoost', undefined, true);
+        this.autoPickBooster();
       }
       this.evaluateRound();
     },

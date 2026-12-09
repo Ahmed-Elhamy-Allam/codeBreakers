@@ -135,15 +135,18 @@ export function isValidGuess(guess: unknown): guess is number[] {
   );
 }
 
-/** Build a math-puzzle hint that never reveals exact digits/positions. */
-export function buildHint(secret: number[], rand: () => number = Math.random): string {
+/**
+ * Every clue we can give about a code: plain math, plus position clues that
+ * narrow things down without naming a digit. Never reveals a digit outright.
+ */
+export function allHints(secret: number[]): string[] {
   const sum = secret.reduce((a, b) => a + b, 0);
   const product = secret.reduce((a, b) => a * b, 1);
   const avg = sum / secret.length;
   const even = secret.filter((d) => d % 2 === 0).length;
   const max = Math.max(...secret);
   const min = Math.min(...secret);
-
+  const len = secret.length;
   const hints = [
     `The sum of all digits is ${sum}.`,
     `The average of the digits is ${avg.toFixed(2)}.`,
@@ -154,6 +157,41 @@ export function buildHint(secret: number[], rand: () => number = Math.random): s
     `The largest and smallest digit differ by ${max - min}.`,
     `The sum of digits is ${sum % 2 === 0 ? 'even' : 'odd'}.`,
   ];
+  // Position clues.
+  for (let i = 0; i < len; i++) {
+    hints.push(`Slot ${i + 1} is ${secret[i] % 2 === 0 ? 'even' : 'odd'}.`);
+    hints.push(`Slot ${i + 1} is ${secret[i] >= 5 ? '5 or more' : 'less than 5'}.`);
+  }
+  const maxAt = secret.indexOf(max);
+  const half = Math.ceil(len / 2);
+  hints.push(`The biggest digit sits in the ${maxAt < half ? 'left' : 'right'} half of the code.`);
+  if (len >= 2) {
+    hints.push(`The first and last digits add up to ${secret[0] + secret[len - 1]}.`);
+    const a = 0;
+    const b = len - 1;
+    if (secret[a] !== secret[b]) {
+      hints.push(`Slot ${a + 1} is ${secret[a] > secret[b] ? 'bigger' : 'smaller'} than slot ${b + 1}.`);
+    }
+  }
+  return hints;
+}
 
-  return hints[Math.floor(rand() * hints.length)];
+/** Pick a clue the player hasn't seen yet (any clue once they've seen them all). */
+export function buildHint(secret: number[], rand: () => number = Math.random, previous: string[] = []): string {
+  const all = allHints(secret);
+  const fresh = all.filter((h) => !previous.includes(h));
+  const pool = fresh.length ? fresh : all;
+  return pool[Math.floor(rand() * pool.length)];
+}
+
+/** X-Ray: reveal one digit the player doesn't know yet. */
+export function buildReveal(
+  secret: number[],
+  known: number[] = [],
+  rand: () => number = Math.random,
+): { hint: string; position: number } {
+  const unknown = secret.map((_, i) => i).filter((i) => !known.includes(i));
+  const pool = unknown.length ? unknown : secret.map((_, i) => i);
+  const position = pool[Math.floor(rand() * pool.length)];
+  return { hint: `X-Ray: slot ${position + 1} is ${secret[position]}.`, position };
 }

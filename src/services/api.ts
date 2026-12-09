@@ -5,6 +5,10 @@
 import type {
   ApiError,
   CreateCodeResponse,
+  DailyBoardResponse,
+  DailyEntry,
+  DailyGuessResponse,
+  DailyInfo,
   GuessResult,
   HintResponse,
   ResizeCodeResponse,
@@ -63,6 +67,8 @@ export interface GameApi {
   createCode(args: {
     roomCode: string;
     playerId: string;
+    /** Deal one shared code to all of these players. */
+    playerIds?: string[];
     codeLength: number;
     hardMode: boolean;
     round: number;
@@ -76,7 +82,15 @@ export interface GameApi {
     lockedPositions: number[];
     attemptNumber: number;
   }): Promise<GuessResult>;
-  hint(args: { roomCode: string; playerId: string; round: number }): Promise<string>;
+  hint(args: { roomCode: string; playerId: string; round: number; previous?: string[] }): Promise<string>;
+  /** X-Ray power-up: reveal one digit the player doesn't know yet. */
+  xray(args: {
+    roomCode: string;
+    playerId: string;
+    round: number;
+    known: number[];
+  }): Promise<{ hint: string; position: number }>;
+  daily: DailyApi;
   resizeCode(args: {
     roomCode: string;
     playerId: string;
@@ -84,6 +98,20 @@ export interface GameApi {
     newLength: number;
   }): Promise<ResizeCodeResponse>;
 }
+
+export interface DailyApi {
+  info(): Promise<DailyInfo>;
+  guess(playerId: string, guess: number[]): Promise<DailyGuessResponse>;
+  submit(playerId: string, name: string): Promise<{ ok: true; entry: DailyEntry | null }>;
+  board(playerId?: string): Promise<DailyBoardResponse>;
+}
+
+export const dailyApi: DailyApi = {
+  info: () => post<DailyInfo>('/api/daily', { action: 'info' }),
+  guess: (playerId, guess) => post<DailyGuessResponse>('/api/daily', { action: 'guess', playerId, guess }),
+  submit: (playerId, name) => post('/api/daily', { action: 'submit', playerId, name }),
+  board: (playerId) => post<DailyBoardResponse>('/api/daily', { action: 'board', playerId }),
+};
 
 export const api: GameApi = {
   createCode(args) {
@@ -104,4 +132,11 @@ export const api: GameApi = {
   resizeCode(args) {
     return post<ResizeCodeResponse>('/api/resize-code', args, 2);
   },
+
+  async xray(args) {
+    const res = await post<HintResponse>('/api/hint', { ...args, kind: 'xray' });
+    return { hint: res.hint, position: res.position ?? 0 };
+  },
+
+  daily: dailyApi,
 };

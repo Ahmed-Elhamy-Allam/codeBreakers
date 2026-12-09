@@ -6,11 +6,20 @@ import createCode from '../../api/create-code';
 import validateGuess from '../../api/validate-guess';
 import hint from '../../api/hint';
 import resizeCode from '../../api/resize-code';
+import daily from '../../api/daily';
 import { ApiRequestError, type GameApi } from '@/services/api';
-import type { GuessResult, ResizeCodeResponse, CreateCodeResponse } from '@/types/game';
+import type {
+  CreateCodeResponse,
+  DailyBoardResponse,
+  DailyEntry,
+  DailyGuessResponse,
+  DailyInfo,
+  GuessResult,
+  ResizeCodeResponse,
+} from '@/types/game';
 import { call } from './http';
 
-type Method = 'createCode' | 'validateGuess' | 'hint' | 'resizeCode';
+type Method = 'createCode' | 'validateGuess' | 'hint' | 'resizeCode' | 'xray' | 'daily';
 
 export class FakeServer {
   calls: { method: Method; args: unknown }[] = [];
@@ -61,5 +70,16 @@ export class FakeServer {
       (await this.run<{ result: GuessResult }>('validateGuess', validateGuess, args)).result,
     hint: async (args) => (await this.run<{ hint: string }>('hint', hint, args)).hint,
     resizeCode: (args) => this.run<ResizeCodeResponse>('resizeCode', resizeCode, args),
+    xray: async (args) => {
+      const r = await this.run<{ hint: string; position: number }>('xray', hint, { ...args, kind: 'xray' });
+      return { hint: r.hint, position: r.position };
+    },
+    daily: {
+      info: () => this.run<DailyInfo>('daily', daily, { action: 'info' }),
+      guess: (playerId, guess) => this.run<DailyGuessResponse>('daily', daily, { action: 'guess', playerId, guess }),
+      submit: (playerId, name) =>
+        this.run<{ ok: true; entry: DailyEntry | null }>('daily', daily, { action: 'submit', playerId, name }),
+      board: (playerId) => this.run<DailyBoardResponse>('daily', daily, { action: 'board', playerId }),
+    },
   };
 }

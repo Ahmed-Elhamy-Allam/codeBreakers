@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  allHints,
   buildHint,
+  buildReveal,
   changedPositions,
   generateCode,
   isValidGuess,
@@ -113,16 +115,49 @@ describe('helpers', () => {
 
   it('buildHint never reveals the digits themselves', () => {
     const secret = [3, 8, 1, 6];
-    const all = new Set<string>();
-    for (let i = 0; i < 6; i++) all.add(buildHint(secret, () => i / 6 + 0.01));
-    expect(all.size).toBe(6);
-    for (const h of all) expect(h).not.toContain('3816');
-    expect([...all]).toContain('The sum of all digits is 18.');
-    expect([...all]).toContain('Multiplying all digits together equals 144.');
-    expect([...all]).toContain('2 of the digits are even.');
+    const all = allHints(secret);
+    for (const h of all) {
+      expect(h).not.toContain('3816');
+      // No clue names a slot's digit outright.
+      expect(h).not.toMatch(/slot \d+ is \d\.$/i);
+    }
+    expect(all).toContain('The sum of all digits is 18.');
+    expect(all).toContain('Multiplying all digits together equals 144.');
+    expect(all).toContain('2 of the digits are even.');
+  });
+
+  it('includes position clues that are true for the code', () => {
+    const all = allHints([3, 8, 1, 6]);
+    expect(all).toContain('Slot 1 is odd.');
+    expect(all).toContain('Slot 2 is 5 or more.');
+    expect(all).toContain('The biggest digit sits in the left half of the code.');
+    expect(all).toContain('The first and last digits add up to 9.');
+    expect(all).toContain('Slot 1 is smaller than slot 4.');
   });
 
   it('buildHint explains a zero product', () => {
-    expect(buildHint([0, 1, 2], () => 0.4)).toMatch(/equals 0/);
+    expect(allHints([0, 1, 2])).toContain('Multiplying all digits together equals 0 (at least one digit is zero).');
+  });
+
+  it('buildHint never repeats a clue until every clue was shown', () => {
+    const secret = [3, 8, 1, 6];
+    const total = allHints(secret).length;
+    const seen: string[] = [];
+    for (let i = 0; i < total; i++) seen.push(buildHint(secret, Math.random, seen));
+    expect(new Set(seen).size).toBe(total);
+    // Once all were shown it still answers.
+    expect(allHints(secret)).toContain(buildHint(secret, Math.random, seen));
+  });
+
+  it('buildReveal names one digit the player does not know yet', () => {
+    const secret = [3, 8, 1, 6];
+    for (let i = 0; i < 20; i++) {
+      const r = buildReveal(secret, [0, 1, 2]);
+      expect(r.position).toBe(3);
+      expect(r.hint).toBe('X-Ray: slot 4 is 6.');
+    }
+    // Everything known: still reveals something valid.
+    const r = buildReveal(secret, [0, 1, 2, 3], () => 0);
+    expect(r.hint).toBe('X-Ray: slot 1 is 3.');
   });
 });
