@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, watch } from 'vue';
 import { sound } from '@/services/SoundService';
-import { BOOSTERS, BOOSTER_PICK_SECONDS } from '@/types/game';
+import { BOOSTERS, BOOSTER_PICK_SECONDS, VARIANTS } from '@/types/game';
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
@@ -91,15 +91,34 @@ const boosters = Object.values(BOOSTERS);
           <li>⏱️ <b class="text-white">Team pool:</b> your team's time (or tries) drains as you play. Leftovers roll into the next round.</li>
           <li>💡 <b class="text-white">Hints</b> cost from <i>your team's</i> pool and give a math clue — never the digits.</li>
           <li>🏆 <b class="text-white">Points</b> reward cracking first and fast. Hints cost points. Run dry and you score 0 that round.</li>
-          <li>🎁 You get {{ BOOSTER_PICK_SECONDS }} seconds to pick a power-up, or one is picked for you.</li>
+          <li>🎁 Crack it and you're dealt 3 random power-up cards. You get {{ BOOSTER_PICK_SECONDS }} seconds to keep one, or one is picked for you.</li>
+          <li>🔥 <b class="text-white">Streaks:</b> 2+ improving guesses in a row puts you on fire — bonus points when you crack it.</li>
+          <li>💡 Hints get cheaper the longer you've been guessing.</li>
         </ul>
+
+        <h3 class="mb-3 font-display text-2xl text-arcade-cyan">Game types</h3>
+        <div class="mb-3 grid gap-3 sm:grid-cols-2">
+          <div v-for="(v, id) in VARIANTS" :key="id" class="card-inset flex items-center gap-3 p-3">
+            <span class="text-4xl">{{ v.icon }}</span>
+            <div>
+              <p class="font-display text-lg">{{ v.label }}</p>
+              <p class="text-sm text-ink-200">{{ v.blurb }}</p>
+            </div>
+          </div>
+        </div>
+        <p class="mb-8 text-sm text-ink-200">
+          ⚔️ <b class="text-white">Sudden-death finale</b> (optional): the last round gives everyone the same code — first crack wins +1500.
+        </p>
 
         <h3 class="mb-3 font-display text-2xl text-arcade-cyan">Power-ups</h3>
         <div class="mb-8 grid gap-3 sm:grid-cols-2">
           <div v-for="b in boosters" :key="b.type" class="card-inset flex items-center gap-3 p-3">
             <span class="text-4xl">{{ b.icon }}</span>
             <div>
-              <p class="font-display text-lg">{{ b.label }}</p>
+              <p class="font-display text-lg">
+                {{ b.label }}
+                <span class="ml-1 text-[10px] font-bold tracking-widest text-ink-300">{{ b.rarity.toUpperCase() }}</span>
+              </p>
               <p class="text-sm text-ink-200">{{ b.description }}</p>
             </div>
           </div>

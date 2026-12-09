@@ -8,9 +8,24 @@ import SoundToggle from '@/components/SoundToggle.vue';
 import HowToPlayModal from '@/components/HowToPlayModal.vue';
 import NotificationCenter from '@/components/NotificationCenter.vue';
 import ChatPanel from '@/components/ChatPanel.vue';
+import EmoteLayer from '@/components/EmoteLayer.vue';
+import WhatsNewModal from '@/components/WhatsNewModal.vue';
+import { hasUnseenNews } from '@/ui/whatsNew';
+import { useRoute } from 'vue-router';
+import { applySkin, loadProfile } from '@/services/profile';
 
 const store = useGameStore();
+const route = useRoute();
 const showHelp = ref(false);
+const showNews = ref(false);
+const newsDot = ref(hasUnseenNews());
+
+function openNews(): void {
+  sound.init();
+  sound.play('click');
+  showNews.value = true;
+  newsDot.value = false;
+}
 
 function openHelp(): void {
   sound.init();
@@ -28,6 +43,7 @@ onMounted(() => {
   window.addEventListener('pointerdown', unlock);
   window.addEventListener('keydown', unlock);
 
+  applySkin(loadProfile().skin);
   void store.initChat();
   initAnalytics();
   grantConsent(true);
@@ -51,6 +67,19 @@ onMounted(() => {
         <button class="btn-ghost btn-sm" title="How to play" @click="openHelp">
           <span class="text-base">📖</span><span class="hidden sm:inline">How to play</span>
         </button>
+        <button
+          class="btn-ghost btn-sm relative border-arcade-yellow/70"
+          title="What's new"
+          aria-label="What's new"
+          @click="openNews"
+        >
+          <span class="text-base">✨</span><span class="hidden sm:inline">What's new</span>
+          <span
+            v-if="newsDot"
+            class="absolute -right-1.5 -top-1.5 animate-heartbeat rounded-full bg-arcade-pink px-1.5 text-[10px] font-black text-white shadow-glow-pink"
+            >NEW</span
+          >
+        </button>
         <SoundToggle />
       </div>
     </header>
@@ -62,6 +91,8 @@ onMounted(() => {
       </RouterView>
     </main>
     <HowToPlayModal :open="showHelp" @close="showHelp = false" />
+    <WhatsNewModal :open="showNews" @close="showNews = false" />
+    <EmoteLayer :big="route.path === '/tv'" />
     <NotificationCenter />
     <ChatPanel />
   </div>

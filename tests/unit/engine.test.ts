@@ -165,7 +165,16 @@ describe('scoring & leaderboard', () => {
     Object.assign(s.boards.a, { status: 'solved', solvedAt: 31_000, attemptsUsed: 5, hintsUsed: ['h'] });
     s.boards.b.attemptsUsed = 7;
     E.foldRound(s);
-    expect(s.players.a.stats).toEqual({ totalTries: 5, totalSolveTime: 30, roundsSolved: 1, hintsUsed: 1 });
+    expect(s.players.a.stats).toEqual({
+      totalTries: 5,
+      totalSolveTime: 30,
+      roundsSolved: 1,
+      hintsUsed: 1,
+      attacks: 0,
+      clutches: 0,
+      bestStreak: 0,
+      fastestSolve: 5,
+    });
     expect(s.players.b.stats.roundsSolved).toBe(0);
     expect(s.players.b.stats.totalTries).toBe(7);
   });

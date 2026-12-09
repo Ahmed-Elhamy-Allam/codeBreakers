@@ -170,13 +170,48 @@ describe('BoosterModal', () => {
     Object.assign(store.boards.me, { status: 'solved', boosterPending: true, solvedAt: Date.now() });
     store.showBoosterModal = true;
     store.boosterDeadline = store.nowMs + 20_000;
+    store.boosterHand = ['sabotage', 'mercy', 'xray'];
   });
 
-  it('shows four power-ups with a countdown', () => {
+  it('deals the hand as cards with rarity and a countdown', () => {
     const w = mount(BoosterModal);
-    expect(w.findAll('button[aria-label]').length).toBeGreaterThanOrEqual(4);
+    const cards = w.findAll('button[aria-label]');
+    expect(cards).toHaveLength(3);
     expect(w.text()).toContain('POWER-UP!');
     expect(w.text()).toMatch(/20s/);
+    expect(w.text()).toContain('COMMON');
+    expect(w.text()).toContain('RARE');
+    expect(w.text()).toContain('EPIC');
+    expect(w.text()).toContain('You drew 3 cards');
+  });
+
+  it('only shows the cards that were dealt', () => {
+    const store = useGameStore();
+    store.boosterHand = ['freeze', 'shield', 'doubleDown'];
+    const w = mount(BoosterModal);
+    expect(w.find('button[aria-label^="Freeze"]').exists()).toBe(true);
+    expect(w.find('button[aria-label^="Shield"]').exists()).toBe(true);
+    expect(w.find('button[aria-label^="Double Down"]').exists()).toBe(true);
+    expect(w.find('button[aria-label^="Sabotage"]').exists()).toBe(false);
+  });
+
+  it('X-Ray asks which teammate to scan', async () => {
+    const store = useGameStore();
+    const spy = vi.spyOn(store, 'chooseBooster').mockResolvedValue();
+    const w = mount(BoosterModal);
+    await w.find('button[aria-label^="X-Ray"]').trigger('click');
+    expect(spy).not.toHaveBeenCalled();
+    expect(w.text()).toContain('Which teammate gets the X-Ray?');
+    await w.findAll('button').find((b) => b.text().includes('Send X-Ray'))!.trigger('click');
+    expect(spy).toHaveBeenCalledWith('xray', 'mate');
+  });
+
+  it('the pick timer is 10s in Blitz', () => {
+    const store = useGameStore();
+    store.config.variant = 'blitz';
+    store.boosterDeadline = null;
+    const w = mount(BoosterModal);
+    expect(w.text()).toMatch(/10s/);
   });
 
   it('picking a power-up calls the store', async () => {
@@ -193,9 +228,9 @@ describe('BoosterModal', () => {
     const w = mount(BoosterModal);
     await w.find('button[aria-label^="Mercy"]').trigger('click');
     expect(spy).not.toHaveBeenCalled();
-    expect(w.text()).toContain('Who gets the mercy?');
+    expect(w.text()).toContain('Which teammate gets the Mercy?');
     await w.findAll('button').find((b) => b.text().includes('MATE'))!.trigger('click');
-    await w.findAll('button').find((b) => b.text().includes('Send mercy'))!.trigger('click');
+    await w.findAll('button').find((b) => b.text().includes('Send Mercy'))!.trigger('click');
     expect(spy).toHaveBeenCalledWith('mercy', 'mate');
   });
 

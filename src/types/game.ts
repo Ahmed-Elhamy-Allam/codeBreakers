@@ -13,6 +13,25 @@
 /** How a round is bounded. The clock is a SHARED team pool. */
 export type GameMode = 'time' | 'tries';
 
+/**
+ * How codes are dealt:
+ *  - classic: everyone cracks their own code.
+ *  - relay: each team shares one code and teammates take turns guessing.
+ *  - bossVault: the whole room cracks one huge code together.
+ *  - blitz: classic, but every round is a short sprint with quick power-ups.
+ */
+export type GameVariant = 'classic' | 'relay' | 'bossVault' | 'blitz';
+
+export const VARIANTS: Record<GameVariant, { label: string; icon: string; blurb: string }> = {
+  classic: { label: 'Classic', icon: '🔐', blurb: 'Everyone cracks their own code.' },
+  relay: { label: 'Relay', icon: '🤝', blurb: 'One code per team. Take turns guessing.' },
+  bossVault: { label: 'Boss Vault', icon: '🐉', blurb: 'The whole room vs one giant code.' },
+  blitz: { label: 'Blitz', icon: '⚡', blurb: '1-minute rounds, quick power-ups.' },
+};
+
+/** What a given round plays like (sudden death can take over the last one). */
+export type RoundKind = 'classic' | 'relay' | 'boss' | 'suddenDeath';
+
 /** Default number of rounds; also the historical constant. */
 export const TOTAL_ROUNDS = 3 as const;
 
@@ -55,6 +74,27 @@ export const BOOSTER_PICK_SECONDS = 20;
 export const BOOSTER_WAIT_LIMIT_SECONDS = 30;
 /** Pool step used by Team Boost / Sabotage. */
 export const BOOST_STEP = { time: 60, tries: 2 } as const;
+/** Pool moved by Steal (from the leading enemy team to yours). */
+export const STEAL_STEP = { time: 45, tries: 2 } as const;
+/** How long timed attacks last. */
+export const EFFECT_MS = { freeze: 8000, fog: 12000, scramble: 15000 } as const;
+/** Cards dealt to a solver; they keep one. */
+export const HAND_SIZE = 3;
+/** Blitz: every round gets a fresh, short pool and a quicker power-up pick. */
+export const BLITZ = { time: 60, tries: 8, pickSeconds: 10 } as const;
+/** Sudden death: a fresh minimum pool so nobody starts the finale dry. */
+export const SUDDEN_DEATH = { time: 90, tries: 10, bonus: 1500 } as const;
+/** Extra digits on the Boss Vault code. */
+export const BOSS_EXTRA_DIGITS = 3;
+/** Bonus per streak step once you're on fire (2+ improving guesses). */
+export const STREAK_BONUS = 75;
+/** Streak steps that count towards the bonus. */
+export const STREAK_CAP = 6;
+/** Quick reactions anyone can fling across the screen. */
+export const EMOTES = ['😂', '🔥', '💀', '👀', '🐢', '😈', '🎉', '😱'] as const;
+export type Emote = (typeof EMOTES)[number];
+/** Minimum gap between two emotes from one player. */
+export const EMOTE_COOLDOWN_MS = 700;
 
 // ------------------------------------------------------------------
 // Players & teams
@@ -70,10 +110,27 @@ export interface PlayerStats {
   roundsSolved: number;
   /** Total hints purchased across all rounds. */
   hintsUsed: number;
+  /** Attack power-ups played (Sabotage, Freeze, Fog, ...). */
+  attacks: number;
+  /** Codes cracked with the team pool nearly empty. */
+  clutches: number;
+  /** Longest streak of improving guesses. */
+  bestStreak: number;
+  /** Fewest guesses on a code this player cracked themselves (0 = none). */
+  fastestSolve: number;
 }
 
 export function emptyStats(): PlayerStats {
-  return { totalTries: 0, totalSolveTime: 0, roundsSolved: 0, hintsUsed: 0 };
+  return {
+    totalTries: 0,
+    totalSolveTime: 0,
+    roundsSolved: 0,
+    hintsUsed: 0,
+    attacks: 0,
+    clutches: 0,
+    bestStreak: 0,
+    fastestSolve: 0,
+  };
 }
 
 export interface Player {
@@ -86,6 +143,8 @@ export interface Player {
   totalScore: number;
   /** Cumulative stats across rounds. */
   stats: PlayerStats;
+  /** Watching only (TV mode): never on a team, never dealt a code. */
+  spectator?: boolean;
 }
 
 export interface Team {
@@ -120,6 +179,10 @@ export interface RoomConfig {
    * players must keep reasoning. Mirrors the classic Mastermind feel.
    */
   lockCorrect: boolean;
+  /** How codes are dealt (see GameVariant). */
+  variant: GameVariant;
+  /** The last round is a race: everyone gets the SAME code, first crack wins big. */
+  suddenDeath: boolean;
 }
 
 export const DEFAULT_ROOM_CONFIG: RoomConfig = {
@@ -132,6 +195,8 @@ export const DEFAULT_ROOM_CONFIG: RoomConfig = {
   codeLength: 4,
   hintCost: 60,
   lockCorrect: false,
+  variant: 'classic',
+  suddenDeath: false,
 };
 
 // ------------------------------------------------------------------
@@ -160,13 +225,31 @@ export interface GuessResult {
   solved: boolean;
   /** 1-indexed guess number for this player this round. */
   attemptNumber: number;
+  /** Client-side: who made the guess (shared-code feeds). */
+  by?: string;
+  /** Client-side: shared-clock ms the guess landed (feed ordering). */
+  at?: number;
 }
 
 // ------------------------------------------------------------------
 // Boosters / destroyers (chosen after cracking a code)
 // ------------------------------------------------------------------
 
-export type BoosterType = 'teamBoost' | 'sabotage' | 'difficultyUp' | 'mercy';
+export type BoosterType =
+  | 'teamBoost'
+  | 'sabotage'
+  | 'difficultyUp'
+  | 'mercy'
+  | 'freeze'
+  | 'shield'
+  | 'steal'
+  | 'fog'
+  | 'scramble'
+  | 'xray'
+  | 'doubleDown';
+
+export type BoosterRarity = 'common' | 'rare' | 'epic';
+export type BoosterKind = 'buff' | 'attack' | 'support';
 
 export interface Booster {
   type: BoosterType;
@@ -174,6 +257,12 @@ export interface Booster {
   description: string;
   /** Emoji/icon used in the modal. */
   icon: string;
+  rarity: BoosterRarity;
+  kind: BoosterKind;
+  /** Needs a teammate who is still cracking (Mercy, X-Ray). */
+  needsTeammate?: boolean;
+  /** Changes a code's length: never offered when codes are shared. */
+  resizes?: boolean;
 }
 
 export const BOOSTERS: Record<BoosterType, Booster> = {
@@ -182,26 +271,113 @@ export const BOOSTERS: Record<BoosterType, Booster> = {
     label: 'Team Boost',
     description: '+1 min (or +2 tries) to your whole team.',
     icon: '⚡',
+    rarity: 'common',
+    kind: 'buff',
   },
   sabotage: {
     type: 'sabotage',
     label: 'Sabotage',
     description: '−1 min (or −2 tries) from every enemy team.',
     icon: '💣',
+    rarity: 'common',
+    kind: 'attack',
+  },
+  shield: {
+    type: 'shield',
+    label: 'Shield',
+    description: 'Blocks the next attack on your team.',
+    icon: '🛡️',
+    rarity: 'common',
+    kind: 'buff',
+  },
+  fog: {
+    type: 'fog',
+    label: 'Fog',
+    description: 'Enemies lose sight of their clues for 12s.',
+    icon: '🌫️',
+    rarity: 'common',
+    kind: 'attack',
+  },
+  scramble: {
+    type: 'scramble',
+    label: 'Keypad Scramble',
+    description: 'Shuffles every enemy keypad for 15s.',
+    icon: '🔀',
+    rarity: 'common',
+    kind: 'attack',
+  },
+  freeze: {
+    type: 'freeze',
+    label: 'Freeze',
+    description: 'Enemies can’t submit a guess for 8s.',
+    icon: '🧊',
+    rarity: 'rare',
+    kind: 'attack',
+  },
+  steal: {
+    type: 'steal',
+    label: 'Steal',
+    description: 'Swipe 45s (or 2 tries) from the leading enemy team.',
+    icon: '🦹',
+    rarity: 'rare',
+    kind: 'attack',
   },
   difficultyUp: {
     type: 'difficultyUp',
     label: 'Difficulty Up',
     description: '+1 digit to every enemy code still in play.',
     icon: '🔥',
+    rarity: 'rare',
+    kind: 'attack',
+    resizes: true,
   },
   mercy: {
     type: 'mercy',
     label: 'Mercy',
     description: '−1 digit from a teammate who is still cracking.',
     icon: '🕊️',
+    rarity: 'rare',
+    kind: 'support',
+    needsTeammate: true,
+    resizes: true,
+  },
+  xray: {
+    type: 'xray',
+    label: 'X-Ray',
+    description: 'Reveals one digit of a teammate’s code to them.',
+    icon: '🔍',
+    rarity: 'epic',
+    kind: 'support',
+    needsTeammate: true,
+  },
+  doubleDown: {
+    type: 'doubleDown',
+    label: 'Double Down',
+    description: 'Your team’s next crack scores double.',
+    icon: '✖️2',
+    rarity: 'epic',
+    kind: 'buff',
   },
 };
+
+/** Attacks a Shield can block. */
+export const ATTACKS: BoosterType[] = ['sabotage', 'difficultyUp', 'freeze', 'fog', 'scramble', 'steal'];
+
+/**
+ * A lasting team effect. Entries never change once created (so merging two
+ * copies is a plain union); a Shield or Double Down is used up by adding a
+ * 'consume' entry that points at it.
+ */
+export interface Effect {
+  id: string;
+  kind: 'freeze' | 'fog' | 'scramble' | 'shield' | 'doubleDown' | 'consume';
+  teamId: TeamId;
+  actorId: string;
+  /** Shared-clock ms when a timed effect wears off. */
+  until?: number;
+  /** For 'consume': the id of the Shield / Double Down used up. */
+  ref?: string;
+}
 
 // ------------------------------------------------------------------
 // Per-player round state (client-visible; no secret)
@@ -226,6 +402,20 @@ export interface PlayerBoard {
   solvedAt: number | null;
   /** True between solving and picking a booster (host waits on this). */
   boosterPending: boolean;
+  /** Best "right spot" count so far (live rival progress). */
+  bestCorrect: number;
+  /** Improving guesses in a row; 2+ means on fire. */
+  streak: number;
+  /** Longest streak this round. */
+  maxStreak: number;
+  /** Attack power-ups this player played this round. */
+  attacks: number;
+  /** Cracked with the team pool nearly empty. */
+  clutch: boolean;
+  /** Set when a teammate (Relay) or the room (Boss Vault) cracked the shared code. */
+  assistedBy: string | null;
+  /** X-Ray reveals received this round (free; not counted as hints). */
+  reveals: string[];
   /**
    * Monotonic revision, bumped by the board's OWNER on every change. When two
    * copies of a board disagree, the higher revision wins, so a stale host
@@ -244,7 +434,7 @@ export interface PoolDelta {
   id: string;
   teamId: TeamId;
   delta: number;
-  reason: 'guess' | 'hint' | 'teamBoost' | 'sabotage';
+  reason: 'guess' | 'hint' | 'teamBoost' | 'sabotage' | 'steal';
   actorId: string;
 }
 
@@ -276,6 +466,8 @@ export interface GameState {
   finishOrder: string[];
   /** True once the current round's scores were banked into player totals. */
   roundFolded: boolean;
+  /** Team effects (Freeze, Shield, ...) for the current round, keyed by id. */
+  effects: Record<string, Effect>;
 }
 
 export interface LeaderboardPlayerRow {
@@ -317,7 +509,8 @@ export type GameEventType =
   | 'boosterChosen'
   | 'codeResized'
   | 'gameFinished'
-  | 'hintPurchased';
+  | 'hintPurchased'
+  | 'emote';
 
 // ------------------------------------------------------------------
 // Chat
@@ -381,7 +574,17 @@ export type GuessMadeEvent = BaseEvent<
 >;
 export type PlayerSolvedEvent = BaseEvent<
   'playerSolved',
-  { playerId: string; round: number; roundScore: number; solvedAt: number; rev: number }
+  {
+    playerId: string;
+    round: number;
+    roundScore: number;
+    solvedAt: number;
+    rev: number;
+    /** Set when this board was solved by someone else on a shared code. */
+    assistedBy?: string | null;
+    /** e.g. using up the team's Double Down. */
+    effects?: Effect[];
+  }
 >;
 export type PlayerFailedEvent = BaseEvent<
   'playerFailed',
@@ -397,6 +600,10 @@ export type BoosterChosenEvent = BaseEvent<
     deltas: PoolDelta[];
     rev: number;
     auto?: boolean;
+    /** Effects created (Freeze, Shield, ...) and shields used up. */
+    effects?: Effect[];
+    /** Enemy teams whose Shield blocked this attack. */
+    blocked?: TeamId[];
   }
 >;
 export type CodeResizedEvent = BaseEvent<
@@ -411,7 +618,9 @@ export type HintPurchasedEvent = BaseEvent<
   'hintPurchased',
   { playerId: string; round: number; teamId: TeamId; hint: string; delta: PoolDelta; rev: number }
 >;
+export type EmoteEvent = BaseEvent<'emote', { playerId: string; emoji: string }>;
 export type GameEvent =
+  | EmoteEvent
   | StateSyncEvent
   | PlayerJoinedEvent
   | PlayerLeftEvent
@@ -444,6 +653,11 @@ export interface AblyTokenResponse {
 export interface CreateCodeRequest {
   roomCode: string;
   playerId: string;
+  /**
+   * Optional: deal ONE code to all of these players (Relay, Boss Vault,
+   * sudden death). `playerId` must be one of them.
+   */
+  playerIds?: string[];
   codeLength: number;
   hardMode: boolean;
   round: number;
@@ -475,11 +689,60 @@ export interface HintRequest {
   roomCode: string;
   playerId: string;
   round: number;
+  /** 'xray' reveals one digit; default is a math/position clue. */
+  kind?: 'clue' | 'xray';
+  /** Clues already shown, so the server picks a new one. */
+  previous?: string[];
+  /** X-Ray: positions the player already knows. */
+  known?: number[];
 }
 
 export interface HintResponse {
   ok: true;
   hint: string;
+  /** X-Ray only: the revealed position. */
+  position?: number;
+}
+
+// ------------------------------------------------------------------
+// Daily Vault (solo puzzle, one code per UTC day)
+// ------------------------------------------------------------------
+
+export const DAILY_CODE_LENGTH = 5;
+
+export interface DailyEntry {
+  rank: number;
+  name: string;
+  tries: number;
+  seconds: number;
+  playerId: string;
+}
+
+export type DailyRequest =
+  | { action: 'info' }
+  | { action: 'guess'; playerId: string; guess: number[] }
+  | { action: 'submit'; playerId: string; name: string }
+  | { action: 'board'; playerId?: string };
+
+export interface DailyInfo {
+  ok: true;
+  date: string;
+  codeLength: number;
+}
+export interface DailyGuessResponse {
+  ok: true;
+  result: GuessResult;
+  tries: number;
+  /** Seconds from first guess to the crack (only once solved). */
+  seconds: number | null;
+}
+export interface DailyBoardResponse {
+  ok: true;
+  date: string;
+  top: DailyEntry[];
+  total: number;
+  /** The asking player's own entry, if they submitted. */
+  me: DailyEntry | null;
 }
 
 export interface ResizeCodeResponse {

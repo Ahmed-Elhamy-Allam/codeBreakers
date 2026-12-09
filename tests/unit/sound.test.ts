@@ -54,6 +54,7 @@ class FakeAudioContext {
 const ALL = [
   'key', 'click', 'submit', 'lockIn', 'wrong', 'close', 'win', 'teamSolved', 'rivalSolved', 'lose',
   'victory', 'defeat', 'hint', 'boost', 'powerup', 'sabotage', 'hit', 'alarm', 'tick', 'countdown', 'go', 'whoosh',
+  'emote', 'freeze', 'shield', 'streak', 'steal',
 ] as const;
 
 describe('SoundService', () => {

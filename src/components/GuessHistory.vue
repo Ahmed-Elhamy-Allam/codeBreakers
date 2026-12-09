@@ -1,9 +1,20 @@
 <script setup lang="ts">
 import { useGameStore } from '@/stores/gameStore';
 import type { GuessResult, SlotFeedback } from '@/types/game';
+import { avatarFor } from '@/ui/teamStyle';
 
-defineProps<{ history: GuessResult[] }>();
+const props = defineProps<{
+  history: (GuessResult & { by?: string })[];
+  /** Fog attack: clues hidden for a few seconds. */
+  fogged?: boolean;
+  /** Shared code (Relay / Boss Vault): show who made each guess. */
+  shared?: 'team' | 'room' | null;
+  /** Always colour every slot (Daily Vault gives full feedback). */
+  revealAll?: boolean;
+}>();
 const store = useGameStore();
+const title = () =>
+  props.shared === 'team' ? '📜 Team guesses' : props.shared === 'room' ? '📜 Room guesses' : '📜 Your guesses';
 
 const tileClass: Record<SlotFeedback, string> = {
   correct: 'tile-correct',
@@ -16,14 +27,16 @@ const tileClass: Record<SlotFeedback, string> = {
   <div class="card p-0">
     <div class="flex items-center justify-between border-b-2 border-ink-700 px-5 py-3">
       <p class="flex items-center gap-2 font-display text-lg">
-        📜 Your guesses
+        {{ title() }}
         <span class="rounded-full bg-ink-950 px-2.5 py-0.5 text-sm text-arcade-yellow">{{ history.length }}</span>
       </p>
-      <span class="hidden text-xs font-semibold uppercase tracking-wider text-ink-400 sm:inline">only you see this</span>
+      <span class="hidden text-xs font-semibold uppercase tracking-wider text-ink-400 sm:inline">
+        {{ shared === 'team' ? 'your team sees this' : shared === 'room' ? 'everyone sees this' : 'only you see this' }}
+      </span>
     </div>
 
     <div class="flex flex-wrap items-center gap-2 border-b-2 border-ink-700 px-5 py-2 text-xs font-semibold">
-      <template v-if="store.config.lockCorrect">
+      <template v-if="revealAll || store.config.lockCorrect">
         <span class="chip"><i class="h-2.5 w-2.5 rounded-full bg-arcade-green"></i> right spot</span>
         <span class="chip"><i class="h-2.5 w-2.5 rounded-full bg-arcade-gold"></i> wrong spot</span>
         <span class="chip"><i class="h-2.5 w-2.5 rounded-full bg-ink-600"></i> not in code</span>
@@ -31,20 +44,28 @@ const tileClass: Record<SlotFeedback, string> = {
       <span v-else class="text-ink-300">🧠 Counts only — positions stay secret. Think hard!</span>
     </div>
 
-    <div class="max-h-[340px] overflow-y-auto p-3">
+    <div class="relative max-h-[340px] overflow-y-auto p-3" :class="fogged ? 'fogged' : ''">
+      <div
+        v-if="fogged"
+        class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center font-display text-3xl text-white"
+        role="status"
+      >
+        <span class="animate-bob rounded-2xl bg-ink-950/70 px-5 py-3">🌫️ FOGGED!</span>
+      </div>
       <TransitionGroup name="row" tag="ul" class="flex flex-col-reverse gap-2">
         <li
           v-for="(g, idx) in history"
-          :key="g.attemptNumber + '-' + idx"
+          :key="(g.by ?? '') + g.attemptNumber + '-' + idx"
           class="flex flex-wrap items-center gap-3 rounded-2xl bg-ink-900/60 px-3 py-2"
         >
+          <span v-if="shared && g.by" class="text-xl" :title="store.players[g.by]?.name">{{ avatarFor(g.by) }}</span>
           <span class="w-7 font-display text-ink-400">#{{ g.attemptNumber }}</span>
           <div class="flex gap-1.5" style="perspective: 400px">
             <span
               v-for="(d, i) in g.guess"
               :key="i"
               class="tile h-10 w-9 animate-flipIn text-xl"
-              :class="store.config.lockCorrect || g.solved ? tileClass[g.feedback[i]] : 'tile-idle'"
+              :class="revealAll || store.config.lockCorrect || g.solved ? tileClass[g.feedback[i]] : 'tile-idle'"
               :style="{ animationDelay: i * 70 + 'ms' }"
             >
               {{ d }}
@@ -72,6 +93,10 @@ const tileClass: Record<SlotFeedback, string> = {
 </template>
 
 <style scoped>
+.fogged ul {
+  filter: blur(9px) saturate(0.4);
+  transition: filter 0.3s;
+}
 .row-enter-active {
   transition: all 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
 }

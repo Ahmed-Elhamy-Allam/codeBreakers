@@ -137,3 +137,88 @@ export async function resizeSecretCode(
   await storeSecretCode(roomCode, round, playerId, updated);
   return { updated, previous: existing };
 }
+
+// ------------------------------------------------------------------
+// Daily Vault: one code per UTC day, per-player progress and a leaderboard.
+// ------------------------------------------------------------------
+
+const DAILY_TTL_SECONDS = 60 * 60 * 24 * 3; // keep a few days around
+
+export interface DailyProgress {
+  tries: number;
+  startedAt: number;
+  solvedAt: number | null;
+  name?: string;
+}
+
+const dailyKey = (date: string, suffix: string) => `cb:daily:${date}:${suffix}`;
+
+function parse<T>(raw: unknown): T | null {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+  return raw as T;
+}
+
+/** Today's code, created on first use. NX keeps two racing requests on one code. */
+export async function getOrCreateDailyCode(
+  date: string,
+  make: () => number[],
+): Promise<number[]> {
+  const redis = getClient();
+  const key = dailyKey(date, 'code');
+  const existing = parse<number[]>(await redis.get(key));
+  if (existing) return existing;
+  await redis.set(key, JSON.stringify(make()), { nx: true, ex: DAILY_TTL_SECONDS });
+  return parse<number[]>(await redis.get(key)) ?? [];
+}
+
+export async function getDailyProgress(date: string, playerId: string): Promise<DailyProgress | null> {
+  const redis = getClient();
+  return parse<DailyProgress>(await redis.get(dailyKey(date, `p:${playerId}`)));
+}
+
+export async function setDailyProgress(date: string, playerId: string, p: DailyProgress): Promise<void> {
+  const redis = getClient();
+  await redis.set(dailyKey(date, `p:${playerId}`), JSON.stringify(p), { ex: DAILY_TTL_SECONDS });
+}
+
+/** Fewer tries first, then faster. */
+export function dailyScore(tries: number, seconds: number): number {
+  return tries * 1_000_000 + Math.min(seconds, 999_999);
+}
+
+export async function addDailyEntry(date: string, playerId: string, score: number): Promise<void> {
+  const redis = getClient();
+  const key = dailyKey(date, 'board');
+  await redis.zadd(key, { score, member: playerId });
+  await redis.expire(key, DAILY_TTL_SECONDS);
+}
+
+export async function dailyBoard(
+  date: string,
+  limit: number,
+): Promise<{ playerId: string; score: number }[]> {
+  const redis = getClient();
+  const raw = (await redis.zrange(dailyKey(date, 'board'), 0, limit - 1, { withScores: true })) as (
+    | string
+    | number
+  )[];
+  const out: { playerId: string; score: number }[] = [];
+  for (let i = 0; i + 1 < raw.length; i += 2) out.push({ playerId: String(raw[i]), score: Number(raw[i + 1]) });
+  return out;
+}
+
+export async function dailyCount(date: string): Promise<number> {
+  return (await getClient().zcard(dailyKey(date, 'board'))) ?? 0;
+}
+
+export async function dailyRank(date: string, playerId: string): Promise<number | null> {
+  const r = await getClient().zrank(dailyKey(date, 'board'), playerId);
+  return r == null ? null : r + 1;
+}

@@ -227,7 +227,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
   it('Team Boost and Sabotage leave every client with the same pools', async () => {
     const { w, host, enemy, mate } = await setup();
     await w.solve(host);
-    await host.chooseBooster('sabotage');
+    await w.play(host, 'sabotage');
     await w.flush(10);
     for (const c of [host, enemy, mate]) c.tick();
     expect(enemy.teamRemaining('bravo')).toBe(host.teamRemaining('alpha') - 60);
@@ -235,7 +235,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
     expect(enemy.notifications.some((n) => n.kind === 'sabotage')).toBe(true);
 
     await w.solve(enemy);
-    await enemy.chooseBooster('teamBoost');
+    await w.play(enemy, 'teamBoost');
     await w.flush(10);
     for (const c of [host, enemy, mate]) c.tick();
     expect(enemy.teamRemaining('bravo')).toBe(host.teamRemaining('alpha'));
@@ -260,7 +260,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
   it('Difficulty Up resizes the victim on the server first, then everywhere — and they can still solve', async () => {
     const { w, host, enemy, mate } = await setup();
     await w.solve(host);
-    await host.chooseBooster('difficultyUp');
+    await w.play(host, 'difficultyUp');
     await w.flush(20);
     expect(w.secretOf(enemy)).toHaveLength(5);
     expect(enemy.localBoard!.codeLength).toBe(5);
@@ -280,7 +280,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
     await w.start(host);
     await w.solve(host);
     await w.solve(mate);
-    await Promise.all([host.chooseBooster('difficultyUp'), mate.chooseBooster('difficultyUp')]);
+    await Promise.all([w.play(host, 'difficultyUp'), w.play(mate, 'difficultyUp')]);
     await w.flush(200);
     expect(w.secretOf(victim)).toHaveLength(6);
     expect(victim.localBoard!.codeLength).toBe(6);
@@ -295,7 +295,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
     const victim = await w.join(host, 'Bob');
     await w.start(host);
     await w.solve(host);
-    await host.chooseBooster('difficultyUp');
+    await w.play(host, 'difficultyUp');
     await w.flush(5); // victim got the event; resize in flight
     const pending = victim.submitGuess(w.secretOf(victim).slice(0, 4));
     await w.flush(150);
@@ -320,7 +320,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
     const { w, host, enemy } = await setup();
     w.server.failNext('resizeCode', 5);
     await w.solve(host);
-    await host.chooseBooster('difficultyUp');
+    await w.play(host, 'difficultyUp');
     await w.flush(20);
     expect(enemy.localBoard!.codeLength).toBe(4);
     expect(w.secretOf(enemy)).toHaveLength(4);
@@ -336,7 +336,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
       return rest as never;
     };
     await w.solve(host);
-    await host.chooseBooster('difficultyUp');
+    await w.play(host, 'difficultyUp');
     await w.flush(20);
     expect(enemy.localBoard!.codeLength).toBe(5);
     expect((await w.solve(enemy))?.solved).toBe(true);
@@ -345,7 +345,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
   it('Mercy shrinks a teammate\'s code', async () => {
     const { w, host, mate } = await setup();
     await w.solve(host);
-    await host.chooseBooster('mercy', mate.localPlayerId);
+    await w.play(host, 'mercy', mate.localPlayerId);
     await w.flush(20);
     expect(w.secretOf(mate)).toHaveLength(3);
     expect(mate.localBoard!.codeLength).toBe(3);
@@ -361,7 +361,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
     await mate.submitGuess([7, 7, 7, 9]);
     expect(mate.localBoard!.lockedPositions).toEqual([0, 1, 2]);
     await w.solve(host);
-    await host.chooseBooster('mercy', mate.localPlayerId);
+    await w.play(host, 'mercy', mate.localPlayerId);
     await w.flush(20);
     const secret = w.secretOf(mate);
     expect(secret).toHaveLength(3);
@@ -380,7 +380,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
     await w.solve(host);
     await w.solve(g);
     expect(host.phase).toBe('playing'); // both still choosing
-    await host.chooseBooster('teamBoost');
+    await w.play(host, 'teamBoost');
     await w.flush(BOOSTER_PICK_SECONDS * 1000 + 100);
     g.tick();
     await w.flush(10);
@@ -392,7 +392,7 @@ describe('boosters (the "stuck after a power" bugs)', () => {
   it('a booster can only be chosen once', async () => {
     const { w, host } = await setup();
     await w.solve(host);
-    await Promise.all([host.chooseBooster('sabotage'), host.chooseBooster('sabotage')]);
+    await Promise.all([w.play(host, 'sabotage'), w.play(host, 'sabotage')]);
     await w.flush(10);
     expect(w.bus.ofType('boosterChosen')).toHaveLength(1);
   });
@@ -417,7 +417,7 @@ describe('tries mode (players stuck forever before)', () => {
     const mate = await w.join(host, 'Cy', 'alpha');
     await w.start(host);
     await w.solve(enemy);
-    await enemy.chooseBooster('teamBoost');
+    await w.play(enemy, 'teamBoost');
     await w.flush(10);
     await w.miss(mate);
     await w.miss(mate);
@@ -436,7 +436,7 @@ describe('tries mode (players stuck forever before)', () => {
     await w.start(host);
     await w.miss(enemy);
     await w.solve(host);
-    await host.chooseBooster('sabotage');
+    await w.play(host, 'sabotage');
     await w.flush(20);
     expect(enemy.boards[enemy.localPlayerId].status).toBe('failed');
     expect(host.phase).toBe('roundTransition');
@@ -475,9 +475,9 @@ describe('time mode', () => {
     await w.start(host);
     await w.flush(100_000);
     await w.solve(host);
-    await host.chooseBooster('teamBoost');
+    await w.play(host, 'teamBoost');
     await w.solve(g);
-    await g.chooseBooster('teamBoost');
+    await w.play(g, 'teamBoost');
     await w.flush(10);
     expect(host.phase).toBe('roundTransition');
     // 600 − 100s used + 60s boost.
@@ -512,10 +512,10 @@ describe('time mode', () => {
     const g = await w.join(host, 'Bob');
     await w.start(host);
     await w.solve(host);
-    await host.chooseBooster('teamBoost');
+    await w.play(host, 'teamBoost');
     // Host never ticks; the guest's events alone must drive the round end.
     await w.solve(g);
-    await g.chooseBooster('sabotage');
+    await w.play(g, 'sabotage');
     await w.flush(10);
     expect(host.phase).toBe('roundTransition');
   });
@@ -530,7 +530,7 @@ describe('disconnects, host migration, rejoin', () => {
     w.bus.kill(quitter.localPlayerId);
     await w.flush(10);
     await w.solve(host);
-    await host.chooseBooster('teamBoost');
+    await w.play(host, 'teamBoost');
     await w.flush(10);
     expect(host.phase).toBe('roundTransition');
   });
@@ -549,9 +549,9 @@ describe('disconnects, host migration, rejoin', () => {
     expect(other.isHost).toBe(false);
     expect(other.players[newHost.localPlayerId].isHost).toBe(true);
     await w.solve(g1);
-    await g1.chooseBooster('teamBoost');
+    await w.play(g1, 'teamBoost');
     await w.solve(g2);
-    await g2.chooseBooster('teamBoost');
+    await w.play(g2, 'teamBoost');
     await w.flush(10);
     expect(newHost.phase).toBe('roundTransition');
     await newHost.nextRound();
@@ -602,7 +602,7 @@ describe('disconnects, host migration, rejoin', () => {
     await w.start(host);
     g.transport.dropIncoming(50);
     await w.solve(mate);
-    await mate.chooseBooster('sabotage');
+    await w.play(mate, 'sabotage');
     await w.flush(10);
     expect(g.boards[mate.localPlayerId].status).toBe('cracking'); // missed it
     g.transport.dropIncoming(-50);
@@ -636,7 +636,7 @@ describe('disconnects, host migration, rejoin', () => {
     expect(late.isSpectator).toBe(true);
     expect(await late.submitGuess([1, 2, 3, 4])).toBeNull();
     await w.solve(host);
-    await host.chooseBooster('teamBoost');
+    await w.play(host, 'teamBoost');
     await w.flush(10);
     await host.nextRound();
     await w.flush(4000);
@@ -669,14 +669,14 @@ describe('sound cues', () => {
     }
     await w.start(host);
     await w.solve(host);
-    await host.chooseBooster('sabotage');
+    await w.play(host, 'sabotage');
     await w.flush(20);
     expect(played.get('enemy')).toEqual(expect.arrayContaining(['rivalSolved', 'hit']));
     expect(played.get('mate')).toContain('teamSolved');
     await w.solve(mate);
-    await mate.chooseBooster('teamBoost');
+    await w.play(mate, 'teamBoost');
     await w.solve(enemy);
-    await enemy.chooseBooster('teamBoost');
+    await w.play(enemy, 'teamBoost');
     await w.flush(20);
     expect(host.phase).toBe('finished');
     const winnerIsAlpha = host.leaderboard[0].teamId === 'alpha';
@@ -712,14 +712,14 @@ describe('a full game', () => {
       expect(all.every((c) => c.round === round && c.phase === 'playing')).toBe(true);
       await w.miss(bob);
       await w.solve(cy);
-      await cy.chooseBooster(round === 2 ? 'difficultyUp' : 'sabotage');
+      await w.play(cy, round === 2 ? 'difficultyUp' : 'sabotage');
       await w.flush(20);
       await w.solve(bob);
-      await bob.chooseBooster('teamBoost');
+      await w.play(bob, 'teamBoost');
       await w.solve(host);
-      await host.chooseBooster('mercy', cy.localPlayerId); // cy already solved: no-op
+      await w.play(host, 'mercy', cy.localPlayerId); // cy already solved: no-op
       await w.solve(dee);
-      await dee.chooseBooster('teamBoost');
+      await w.play(dee, 'teamBoost');
       await w.flush(20);
       if (round < 3) {
         expect(all.every((c) => c.phase === 'roundTransition')).toBe(true);

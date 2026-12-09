@@ -2,7 +2,7 @@
 import { createPinia } from 'pinia';
 import { vi } from 'vitest';
 import { useGameStore, defaultDeps } from '@/stores/gameStore';
-import { DEFAULT_ROOM_CONFIG, type RoomConfig, type TeamId } from '@/types/game';
+import { DEFAULT_ROOM_CONFIG, type BoosterType, type RoomConfig, type TeamId } from '@/types/game';
 import { FakeBus } from './fakeBus';
 import { FakeServer } from './fakeServer';
 
@@ -77,5 +77,14 @@ export function makeWorld() {
     return r;
   }
 
-  return { bus, server, client, flush, host, join, start, solve, miss, secretOf, wrongGuess };
+  /**
+   * Play a specific power-up. Hands are dealt at random, so tests stack the
+   * deck: the card is put into the hand first (only while the pick is open).
+   */
+  function play(c: Client, type: BoosterType, target?: string) {
+    if (c.showBoosterModal && !c.boosterHand.includes(type)) c.boosterHand = [...c.boosterHand, type];
+    return c.chooseBooster(type, target);
+  }
+
+  return { bus, server, client, flush, host, join, start, solve, miss, secretOf, wrongGuess, play };
 }
