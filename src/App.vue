@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue';
 import { sound } from '@/services/SoundService';
 import { useGameStore } from '@/stores/gameStore';
 import { initAnalytics, grantConsent } from '@/services/analytics';
+import ArcadeBackground from '@/components/ArcadeBackground.vue';
 import SoundToggle from '@/components/SoundToggle.vue';
 import HowToPlayModal from '@/components/HowToPlayModal.vue';
 import NotificationCenter from '@/components/NotificationCenter.vue';
@@ -17,8 +18,8 @@ function openHelp(): void {
   showHelp.value = true;
 }
 
-// Unlock audio on first user interaction (browser autoplay policy).
 onMounted(() => {
+  // Unlock audio on first user interaction (browser autoplay policy).
   const unlock = () => {
     sound.init();
     window.removeEventListener('pointerdown', unlock);
@@ -27,10 +28,7 @@ onMounted(() => {
   window.addEventListener('pointerdown', unlock);
   window.addEventListener('keydown', unlock);
 
-  // Global chat is available everywhere — connect on app start.
   void store.initChat();
-
-  // Microsoft Clarity analytics (session replays, heatmaps, usage insights).
   initAnalytics();
   grantConsent(true);
 });
@@ -38,26 +36,27 @@ onMounted(() => {
 
 <template>
   <div class="relative min-h-screen w-full">
-    <header class="flex items-center justify-between px-6 py-4">
-      <RouterLink to="/" class="font-display text-xl font-black tracking-widest">
-        <span class="neon-text-green">&gt;_</span>
-        <span class="neon-text-cyan">MAUI</span><span class="neon-text-magenta">POWERUP</span>
-      </RouterLink>
-      <div class="flex items-center gap-2">
-        <button
-          class="panel flex items-center gap-2 px-3 py-2 text-sm transition hover:border-neon-cyan"
-          title="How to play"
-          @click="openHelp"
+    <ArcadeBackground />
+    <header class="mx-auto flex max-w-6xl items-center justify-between px-4 py-4 sm:px-6">
+      <RouterLink to="/" class="group flex items-center gap-3" aria-label="MAUIPOWERUP home">
+        <span
+          class="flex h-11 w-11 items-center justify-center rounded-2xl bg-arcade-yellow text-2xl shadow-[0_5px_0_0_#c78a00] transition group-hover:-rotate-6"
+          >🔐</span
         >
-          <span class="text-lg">📖</span>
-          <span class="hidden sm:inline neon-text-cyan">HOW TO PLAY</span>
+        <span class="font-display text-2xl leading-none tracking-wide sm:text-3xl">
+          <span class="title-stroke text-arcade-yellow">MAUI</span><span class="title-stroke text-arcade-pink">POWER</span><span class="title-stroke text-arcade-cyan">UP</span>
+        </span>
+      </RouterLink>
+      <div class="flex items-center gap-3">
+        <button class="btn-ghost btn-sm" title="How to play" @click="openHelp">
+          <span class="text-base">📖</span><span class="hidden sm:inline">How to play</span>
         </button>
         <SoundToggle />
       </div>
     </header>
-    <main class="px-4 pb-12">
+    <main class="px-4 pb-24 sm:px-6">
       <RouterView v-slot="{ Component }">
-        <Transition name="fade" mode="out-in">
+        <Transition name="screen" mode="out-in">
           <component :is="Component" />
         </Transition>
       </RouterView>
@@ -69,12 +68,18 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.25s ease;
+.screen-enter-active,
+.screen-leave-active {
+  transition:
+    opacity 0.25s ease,
+    transform 0.25s ease;
 }
-.fade-enter-from,
-.fade-leave-to {
+.screen-enter-from {
   opacity: 0;
+  transform: translateY(16px) scale(0.98);
+}
+.screen-leave-to {
+  opacity: 0;
+  transform: translateY(-10px);
 }
 </style>

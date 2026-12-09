@@ -1,133 +1,111 @@
 <script setup lang="ts">
-import { onMounted } from 'vue';
+import { computed, onMounted } from 'vue';
+import { useRouter } from 'vue-router';
 import confetti from 'canvas-confetti';
 import { useGameStore } from '@/stores/gameStore';
 import { TEAM_META } from '@/types/game';
+import { avatarFor, formatDuration, teamClass } from '@/ui/teamStyle';
 
 const store = useGameStore();
+const router = useRouter();
 
-const medal = ['🥇', '🥈', '🥉', '🏅'];
-
-const colorText: Record<string, string> = {
-  cyan: 'neon-text-cyan',
-  magenta: 'neon-text-magenta',
-  yellow: 'text-neon-yellow',
-  green: 'neon-text-green',
-};
-
-function fmtTime(seconds: number): string {
-  if (seconds <= 0) return '—';
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return m > 0 ? `${m}m ${s}s` : `${s}s`;
-}
+const rows = computed(() => store.leaderboard);
+/** Podium order: 2nd, 1st, 3rd. */
+const podium = computed(() => {
+  const [a, b, c] = rows.value;
+  return [b, a, c].filter(Boolean);
+});
+const won = computed(() => store.winnerIsLocalTeam(rows.value));
+const heights: Record<number, string> = { 1: 'h-44', 2: 'h-32', 3: 'h-24' };
 
 onMounted(() => {
-  // Celebrate the winner.
-  const end = Date.now() + 1800;
+  const end = Date.now() + 2000;
   const frame = (): void => {
-    confetti({
-      particleCount: 4,
-      angle: 60,
-      spread: 70,
-      origin: { x: 0 },
-      colors: ['#39ff14', '#00f0ff', '#ff00e5'],
-    });
-    confetti({
-      particleCount: 4,
-      angle: 120,
-      spread: 70,
-      origin: { x: 1 },
-      colors: ['#39ff14', '#00f0ff', '#ff00e5'],
-    });
+    const opts = { particleCount: 5, spread: 70, colors: ['#ffd23f', '#ff4fa3', '#2ee6ff', '#7cff4f'], disableForReducedMotion: true };
+    void confetti({ ...opts, angle: 60, origin: { x: 0 } });
+    void confetti({ ...opts, angle: 120, origin: { x: 1 } });
     if (Date.now() < end) requestAnimationFrame(frame);
   };
   frame();
 });
+
+function newGame(): void {
+  store.reset();
+  void router.push('/');
+}
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl pt-6">
-    <h1 class="mb-2 text-center font-display text-4xl font-black neon-text-green animate-flicker">
-      FINAL STANDINGS
+  <div class="mx-auto max-w-4xl pt-2">
+    <h1 class="animate-slam text-center font-display text-6xl sm:text-7xl">
+      <span class="title-stroke" :class="won ? 'text-gradient-gold' : 'text-white'">
+        {{ won ? 'VICTORY!' : 'GAME OVER' }}
+      </span>
     </h1>
-    <p class="mb-8 text-center text-sm uppercase tracking-[0.3em] text-cyan-700">
-      {{ store.config.rounds }} rounds // the dust settles
+    <p class="mb-10 mt-2 text-center font-semibold text-ink-200">
+      {{ store.config.rounds }} rounds · final standings
     </p>
 
-    <div class="space-y-4">
+    <!-- Podium -->
+    <div class="mb-10 flex items-end justify-center gap-3 sm:gap-5">
       <div
-        v-for="row in store.leaderboard"
+        v-for="row in podium"
         :key="row.teamId"
-        class="panel p-5"
-        :class="row.rank === 1 ? 'border-neon-green shadow-neon-green' : ''"
+        class="flex w-28 flex-col items-center sm:w-40"
+        :class="teamClass(row.teamId)"
       >
-        <!-- Team header -->
-        <div class="flex items-center gap-4">
-          <span class="text-3xl">{{ medal[row.rank - 1] ?? '•' }}</span>
-          <div class="flex-1">
-            <p class="font-display text-xl font-bold" :class="colorText[TEAM_META[row.teamId].color]">
-              {{ row.teamName }}
-            </p>
-            <p class="text-xs text-cyan-700">
-              ⏱ {{ fmtTime(row.totalTimeConsumed) }} total solve time // 🎯 {{ row.totalTries }} tries
-            </p>
-          </div>
-          <div class="text-right">
-            <p class="font-display text-3xl font-black neon-text-cyan">{{ row.score }}</p>
-            <p class="text-[10px] uppercase text-cyan-800">points</p>
-          </div>
-        </div>
-
-        <!-- Per-player breakdown -->
-        <div class="mt-4 border-t border-cyber-border pt-3">
-          <div
-            class="mb-1 hidden grid-cols-[2fr_1fr_1fr_1fr_1fr] gap-2 px-2 text-[10px] uppercase tracking-widest text-cyan-800 sm:grid"
-          >
-            <span>Player</span>
-            <span class="text-right">Points</span>
-            <span class="text-right">Solved</span>
-            <span class="text-right">Time</span>
-            <span class="text-right">Tries</span>
-          </div>
-          <ul class="space-y-1">
-            <li
-              v-for="p in row.players"
-              :key="p.playerId"
-              class="grid grid-cols-2 gap-2 rounded bg-cyber-bg/50 px-2 py-2 text-sm sm:grid-cols-[2fr_1fr_1fr_1fr_1fr]"
-              :class="p.playerId === store.localPlayerId ? 'ring-1 ring-neon-cyan/40' : ''"
-            >
-              <span class="flex items-center gap-1 text-gray-200">
-                {{ p.name }}
-                <span v-if="p.isHost" class="text-xs neon-text-magenta">★</span>
-                <span v-if="p.playerId === store.localPlayerId" class="text-xs text-cyan-700">(you)</span>
-              </span>
-              <span class="text-right font-mono neon-text-cyan">
-                <span class="text-[10px] uppercase text-cyan-800 sm:hidden">pts </span>{{ p.score }}
-              </span>
-              <span class="text-right font-mono text-neon-green">
-                <span class="text-[10px] uppercase text-cyan-800 sm:hidden">solved </span>
-                {{ p.roundsSolved }}/{{ store.config.rounds }}
-              </span>
-              <span class="text-right font-mono text-cyan-400">
-                <span class="text-[10px] uppercase text-cyan-800 sm:hidden">time </span>
-                {{ fmtTime(p.totalSolveTime) }}
-              </span>
-              <span class="text-right font-mono text-cyan-400">
-                <span class="text-[10px] uppercase text-cyan-800 sm:hidden">tries </span>{{ p.totalTries }}
-                <span v-if="p.hintsUsed > 0" class="text-[10px] text-neon-yellow"> 🧩{{ p.hintsUsed }}</span>
-              </span>
-            </li>
-            <li v-if="row.players.length === 0" class="px-2 py-2 text-xs italic text-cyan-800">
-              no players
-            </li>
-          </ul>
+        <span class="mb-1 text-5xl" :class="row.rank === 1 ? 'animate-bob' : ''">{{ TEAM_META[row.teamId].mascot }}</span>
+        <p class="truncate text-center font-display text-lg team-text">{{ row.teamName }}</p>
+        <p class="font-display text-2xl">{{ row.score }}</p>
+        <div
+          class="mt-2 flex w-full animate-pop items-start justify-center rounded-t-3xl border-x-4 border-t-4 pt-3 font-display text-5xl team-border"
+          :class="heights[row.rank] ?? 'h-20'"
+          :style="{ background: 'linear-gradient(180deg, var(--team), var(--team-dark))', animationDelay: (4 - row.rank) * 150 + 'ms' }"
+        >
+          <span class="title-stroke text-white">{{ row.rank }}</span>
         </div>
       </div>
     </div>
 
-    <div class="mt-8 flex justify-center">
-      <RouterLink to="/" class="btn-primary" @click="store.reset()"> ↺ New Game </RouterLink>
+    <!-- Details -->
+    <div class="space-y-4">
+      <div
+        v-for="row in rows"
+        :key="row.teamId"
+        class="card border-[3px] p-5 team-border"
+        :class="teamClass(row.teamId)"
+      >
+        <div class="flex items-center gap-3">
+          <span class="text-3xl">{{ ['🥇', '🥈', '🥉', '🏅'][row.rank - 1] ?? '🏅' }}</span>
+          <div class="flex-1">
+            <p class="font-display text-2xl team-text">{{ TEAM_META[row.teamId].mascot }} {{ row.teamName }}</p>
+            <p class="text-sm font-semibold text-ink-300">
+              ⏱ {{ formatDuration(row.totalTimeConsumed) }} solving · 🎯 {{ row.totalTries }} tries
+            </p>
+          </div>
+          <p class="font-display text-4xl">{{ row.score }}</p>
+        </div>
+        <ul class="mt-4 space-y-1.5">
+          <li
+            v-for="p in row.players"
+            :key="p.playerId"
+            class="grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-xl bg-ink-900/70 px-3 py-2 text-sm font-semibold sm:grid-cols-[auto_1fr_repeat(4,5rem)]"
+            :class="p.playerId === store.localPlayerId ? 'ring-2 ring-arcade-yellow' : ''"
+          >
+            <span class="text-xl">{{ avatarFor(p.playerId) }}</span>
+            <span class="truncate">{{ p.name }}<span v-if="p.isHost"> 👑</span></span>
+            <span class="text-right font-display text-lg text-arcade-yellow">{{ p.score }}</span>
+            <span class="hidden text-right text-arcade-lime sm:block" title="rounds cracked">✅ {{ p.roundsSolved }}/{{ store.config.rounds }}</span>
+            <span class="hidden text-right text-ink-200 sm:block" title="solve time">⏱ {{ formatDuration(p.totalSolveTime) }}</span>
+            <span class="hidden text-right text-ink-200 sm:block" title="tries">🎯 {{ p.totalTries }}<span v-if="p.hintsUsed"> 💡{{ p.hintsUsed }}</span></span>
+          </li>
+          <li v-if="row.players.length === 0" class="text-sm text-ink-400">no players</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="mt-10 flex justify-center">
+      <button class="btn-yellow px-10 py-4 text-2xl" @click="newGame">↺ Play again</button>
     </div>
   </div>
 </template>

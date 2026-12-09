@@ -5,6 +5,7 @@
  */
 import * as Ably from 'ably';
 import type { ChatMessage } from '@/types/game';
+import { fetchAblyToken } from './ablyAuth';
 
 const GLOBAL_CHAT_CHANNEL = 'cb:global:chat';
 const CHAT_EVENT = 'chat';
@@ -70,34 +71,32 @@ export class ChatService {
     if (this.connecting) return this.connecting;
 
     this.clientId = clientId;
-    this.connecting = new Promise<void>((resolve, reject) => {
-      this.client = new Ably.Realtime({
-        clientId,
-        authCallback: async (_params, callback) => {
-          try {
-            const res = await fetch('/api/auth-ably', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              // No roomCode: global chat only.
-              body: JSON.stringify({ clientId }),
-            });
-            if (!res.ok) throw new Error(`auth-ably ${res.status}`);
-            const tokenRequest = (await res.json()) as Ably.TokenRequest;
-            callback(null, tokenRequest);
-          } catch (err) {
-            callback((err as Error).message, null);
-          }
-        },
+    this.connecting = (async () => {
+      // One up-front token: if /api is unreachable, give up quietly (chat is
+      // optional) instead of letting Ably retry and spam 404s forever.
+      let first: Ably.TokenRequest | null = await fetchAblyToken({ clientId });
+      await new Promise<void>((resolve, reject) => {
+        this.client = new Ably.Realtime({
+          clientId,
+          authCallback: async (_params, callback) => {
+            try {
+              const token = first ?? (await fetchAblyToken({ clientId }));
+              first = null;
+              callback(null, token);
+            } catch (err) {
+              callback((err as Error).message, null);
+            }
+          },
+        });
+        this.client.connection.once('connected', () => {
+          this.channel = this.client!.channels.get(GLOBAL_CHAT_CHANNEL);
+          void this.channel.attach().then(() => resolve());
+        });
+        this.client.connection.once('failed', (sc) =>
+          reject(new Error(sc.reason?.message ?? 'Chat connection failed')),
+        );
       });
-
-      this.client.connection.once('connected', () => {
-        this.channel = this.client!.channels.get(GLOBAL_CHAT_CHANNEL);
-        void this.channel.attach().then(() => resolve());
-      });
-      this.client.connection.once('failed', (sc) =>
-        reject(new Error(sc.reason?.message ?? 'Chat connection failed')),
-      );
-    }).finally(() => {
+    })().finally(() => {
       this.connecting = null;
     });
 

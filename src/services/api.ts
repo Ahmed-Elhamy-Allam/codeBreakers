@@ -3,32 +3,63 @@
  * All secret handling happens behind these calls.
  */
 import type {
-  CreateCodeResponse,
-  ValidateGuessResponse,
-  HintResponse,
-  GuessResult,
   ApiError,
+  CreateCodeResponse,
+  GuessResult,
+  HintResponse,
+  ResizeCodeResponse,
+  ValidateGuessResponse,
 } from '@/types/game';
 
-async function post<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const json = (await res.json()) as T | ApiError;
-  if (!res.ok || (json as ApiError).ok === false) {
-    throw new Error((json as ApiError).error ?? `Request to ${path} failed`);
+/** An API failure that keeps the HTTP status and any extra error fields. */
+export class ApiRequestError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly data: Partial<ApiError> = {},
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
   }
-  return json as T;
 }
 
-export const api = {
-  /** Mint an Ably token request (returned object is fed to the Ably SDK). */
-  authAbly(clientId: string, roomCode: string): Promise<unknown> {
-    return post<unknown>('/api/auth-ably', { clientId, roomCode });
-  },
+const TIMEOUT_MS = 10_000;
 
+async function post<T>(path: string, body: unknown, retries = 1): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), TIMEOUT_MS) : null;
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl?.signal,
+      });
+      let json: T | ApiError;
+      try {
+        json = (await res.json()) as T | ApiError;
+      } catch {
+        json = { ok: false, error: `Request to ${path} failed (${res.status})` };
+      }
+      if (!res.ok || (json as ApiError).ok === false) {
+        const err = json as ApiError;
+        throw new ApiRequestError(err.error ?? `Request to ${path} failed`, res.status, err);
+      }
+      return json as T;
+    } catch (err) {
+      // Retry network blips / timeouts / 5xx once; never retry a 4xx answer.
+      const status = err instanceof ApiRequestError ? err.status : 0;
+      if (attempt < retries && (status === 0 || status >= 500)) continue;
+      if (err instanceof ApiRequestError) throw err;
+      throw new ApiRequestError('Network problem — check your connection.', 0);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}
+
+export interface GameApi {
   createCode(args: {
     roomCode: string;
     playerId: string;
@@ -36,33 +67,41 @@ export const api = {
     hardMode: boolean;
     round: number;
     lockCorrect: boolean;
-  }): Promise<CreateCodeResponse> {
-    return post<CreateCodeResponse>('/api/create-code', args);
-  },
-
-  async validateGuess(args: {
+  }): Promise<CreateCodeResponse>;
+  validateGuess(args: {
     roomCode: string;
     playerId: string;
     round: number;
     guess: number[];
     lockedPositions: number[];
     attemptNumber: number;
-  }): Promise<GuessResult> {
-    const { result } = await post<ValidateGuessResponse>('/api/validate-guess', args);
-    return result;
-  },
-
-  async hint(args: { roomCode: string; playerId: string; round: number }): Promise<string> {
-    const { hint } = await post<HintResponse>('/api/hint', args);
-    return hint;
-  },
-
+  }): Promise<GuessResult>;
+  hint(args: { roomCode: string; playerId: string; round: number }): Promise<string>;
   resizeCode(args: {
     roomCode: string;
     playerId: string;
     round: number;
     newLength: number;
-  }): Promise<{ ok: true; codeLength: number }> {
-    return post('/api/resize-code', args);
+  }): Promise<ResizeCodeResponse>;
+}
+
+export const api: GameApi = {
+  createCode(args) {
+    return post<CreateCodeResponse>('/api/create-code', args, 2);
+  },
+
+  async validateGuess(args) {
+    // A retried guess is safe: scoring is a pure function of the stored code.
+    const { result } = await post<ValidateGuessResponse>('/api/validate-guess', args);
+    return result;
+  },
+
+  async hint(args) {
+    const { hint } = await post<HintResponse>('/api/hint', args);
+    return hint;
+  },
+
+  resizeCode(args) {
+    return post<ResizeCodeResponse>('/api/resize-code', args, 2);
   },
 };

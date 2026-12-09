@@ -114,8 +114,29 @@ export function scoreGuess(
   };
 }
 
+/**
+ * Positions (within the shorter of the two codes) whose digit differs.
+ * Used after a resize so the client can unlock any green slot whose digit
+ * the server had to change.
+ */
+export function changedPositions(before: number[], after: number[]): number[] {
+  const out: number[] = [];
+  const n = Math.min(before.length, after.length);
+  for (let i = 0; i < n; i++) if (before[i] !== after[i]) out.push(i);
+  return out;
+}
+
+/** True when `guess` is a well-formed array of integer digits 0-9. */
+export function isValidGuess(guess: unknown): guess is number[] {
+  return (
+    Array.isArray(guess) &&
+    guess.length > 0 &&
+    guess.every((d) => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 9)
+  );
+}
+
 /** Build a math-puzzle hint that never reveals exact digits/positions. */
-export function buildHint(secret: number[]): string {
+export function buildHint(secret: number[], rand: () => number = Math.random): string {
   const sum = secret.reduce((a, b) => a + b, 0);
   const product = secret.reduce((a, b) => a * b, 1);
   const avg = sum / secret.length;
@@ -134,5 +155,5 @@ export function buildHint(secret: number[]): string {
     `The sum of digits is ${sum % 2 === 0 ? 'even' : 'odd'}.`,
   ];
 
-  return hints[Math.floor(Math.random() * hints.length)];
+  return hints[Math.floor(rand() * hints.length)];
 }

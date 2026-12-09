@@ -1,17 +1,24 @@
 /**
- * gameStore — strongly-typed Pinia store that owns the entire game loop:
- * lobby/team management, round progression, shared-pool math, scoring,
- * boosters, hints, and Ably event wiring.
+ * gameStore — Pinia store that runs the game loop on top of the pure rules
+ * in `@/game/engine`: lobby/team management, rounds, pools, scoring,
+ * boosters, hints, and realtime event wiring.
  *
- * Authority model: the HOST is the source of truth for shared state
- * (pool, phase, round). Clients apply host-broadcast `stateSync` events.
- * Secret codes live only in KV; this store never sees them.
+ * Authority model:
+ *  - The HOST decides phase changes (start, round end, finish) and pushes
+ *    compact snapshots. If the host disconnects, the connected player with
+ *    the lowest id takes over (everyone computes the same answer).
+ *  - Each player owns their own board and broadcasts its changes with a
+ *    revision number; pool changes travel as idempotent ledger deltas.
+ *  - Secret codes live only in Redis; this store never sees them.
+ *
+ * Network, API and sound are injected through `deps` so tests can run many
+ * stores against an in-memory bus and a fake server.
  */
 import { defineStore } from 'pinia';
+import { markRaw } from 'vue';
 import {
+  BOOSTER_PICK_SECONDS,
   DEFAULT_ROOM_CONFIG,
-  TEAM_META,
-  TEAM_ORDER,
   emptyStats,
   type BoosterType,
   type ChatMessage,
@@ -20,22 +27,56 @@ import {
   type GamePhase,
   type GameState,
   type GuessResult,
-  type LeaderboardPlayerRow,
   type LeaderboardRow,
   type Player,
   type PlayerBoard,
+  type PoolDelta,
   type RoomConfig,
   type Team,
   type TeamId,
+  BOOST_STEP,
+  MAX_CODE_LENGTH,
+  MIN_CODE_LENGTH,
 } from '@/types/game';
+import * as engine from '@/game/engine';
 import { ablyService } from '@/services/ably';
+import type { GameTransport } from '@/services/transport';
+import { api as httpApi, ApiRequestError, type GameApi } from '@/services/api';
 import { chatService, randomAlias } from '@/services/chat';
-import { api } from '@/services/api';
-import { sound } from '@/services/SoundService';
+import { sound as soundService, type SoundPlayer } from '@/services/SoundService';
 import { identifyPlayer, setTag, trackEvent } from '@/services/analytics';
+import { clearSession, loadSession, saveSession } from '@/services/session';
+
+/** Seconds of "3-2-1-GO" before a round's clock starts. */
+export const ROUND_COUNTDOWN_MS = 3500;
+/** How long a joiner waits for the host's answer before giving up. */
+export const JOIN_TIMEOUT_MS = 8000;
+
+export interface StoreDeps {
+  transport: GameTransport;
+  api: GameApi;
+  sound: SoundPlayer;
+  /** Non-reactive runtime bits that must not live in Pinia state. */
+  runtime: {
+    unsubs: (() => void)[];
+    resizeChain: Promise<void>;
+    joinWaiter: { resolve: () => void } | null;
+    timers: Set<ReturnType<typeof setTimeout>>;
+  };
+}
+
+export function defaultDeps(overrides: Partial<Omit<StoreDeps, 'runtime'>> = {}): StoreDeps {
+  return markRaw({
+    transport: ablyService,
+    api: httpApi,
+    sound: soundService,
+    ...overrides,
+    runtime: { unsubs: [], resizeChain: Promise.resolve(), joinWaiter: null, timers: new Set() },
+  });
+}
 
 function genId(): string {
-  return Math.random().toString(36).slice(2, 10);
+  return engine.uid();
 }
 
 function genRoomCode(): string {
@@ -45,17 +86,31 @@ function genRoomCode(): string {
   return code;
 }
 
-function emptyBoard(playerId: string, codeLength: number): PlayerBoard {
+/** One digit off, or every digit present but shuffled: worth an "ooh!". */
+export function isNearMiss(r: GuessResult): boolean {
+  const len = r.guess.length;
+  return !r.solved && (r.correctCount >= len - 1 || r.correctCount + r.presentCount === len);
+}
+
+/** Clamp host-entered config to values the game can actually run with. */
+export function sanitizeConfig(c: RoomConfig): RoomConfig {
+  const clamp = (n: number, lo: number, hi: number, dflt: number) =>
+    Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : dflt;
+  const mode = c.mode === 'tries' ? 'tries' : 'time';
+  const totalTimeSeconds = clamp(c.totalTimeSeconds, 60, 3600, DEFAULT_ROOM_CONFIG.totalTimeSeconds);
+  const totalTries = clamp(c.totalTries, 3, 200, DEFAULT_ROOM_CONFIG.totalTries);
+  const pool = mode === 'time' ? totalTimeSeconds : totalTries;
   return {
-    playerId,
-    status: 'cracking',
-    codeLength,
-    history: [],
-    lockedPositions: [],
-    attemptsUsed: 0,
-    roundScore: 0,
-    hintsUsed: [],
-    solvedAt: null,
+    mode,
+    totalTimeSeconds,
+    totalTries,
+    teamCount: ([2, 3, 4].includes(c.teamCount) ? c.teamCount : 2) as RoomConfig['teamCount'],
+    rounds: clamp(c.rounds, 1, 10, DEFAULT_ROOM_CONFIG.rounds),
+    hardMode: Boolean(c.hardMode),
+    codeLength: clamp(c.codeLength, MIN_CODE_LENGTH, MAX_CODE_LENGTH, 4),
+    // A hint can never cost the whole pool.
+    hintCost: clamp(c.hintCost, 1, Math.max(1, pool - 1), mode === 'time' ? 60 : 3),
+    lockCorrect: Boolean(c.lockCorrect),
   };
 }
 
@@ -68,26 +123,34 @@ interface GameStoreState {
   players: Record<string, Player>;
   teams: Record<string, Team>;
   boards: Record<string, PlayerBoard>;
-  /** Per-team pool (seconds or tries). Banked value at last round start. */
   teamPools: Record<string, number>;
+  ledger: Record<string, PoolDelta>;
   roundStartedAt: number | null;
   finishOrder: string[];
+  roundFolded: boolean;
   leaderboard: LeaderboardRow[];
   connecting: boolean;
   error: string | null;
   // UI state
   showBoosterModal: boolean;
-  elapsedTick: number; // forces reactive timer recompute
+  boosterDeadline: number | null;
+  guessInFlight: boolean;
+  hintInFlight: boolean;
+  /** Shared-clock "now", refreshed every tick; drives all countdowns. */
+  nowMs: number;
+  /** serverTime − localTime, measured on connect. */
+  clockOffset: number;
   // Notifications & chat
   notifications: GameNotification[];
   chat: ChatMessage[];
   unreadChat: number;
-  /** Stable chat identity (persists before a room is joined). */
   chatId: string;
   chatAlias: string;
   chatReady: boolean;
-  /** Transient floating pool-delta labels keyed by teamId. */
+  /** Offline dev mode has no chat backend. */
+  chatDisabled: boolean;
   poolFlash: Record<string, { id: string; delta: number; ts: number } | undefined>;
+  deps: StoreDeps;
 }
 
 export const useGameStore = defineStore('game', {
@@ -101,20 +164,28 @@ export const useGameStore = defineStore('game', {
     teams: {},
     boards: {},
     teamPools: {},
+    ledger: {},
     roundStartedAt: null,
     finishOrder: [],
+    roundFolded: false,
     leaderboard: [],
     connecting: false,
     error: null,
     showBoosterModal: false,
-    elapsedTick: 0,
+    boosterDeadline: null,
+    guessInFlight: false,
+    hintInFlight: false,
+    nowMs: Date.now(),
+    clockOffset: 0,
     notifications: [],
     chat: [],
     unreadChat: 0,
     chatId: '',
     chatAlias: '',
     chatReady: false,
+    chatDisabled: false,
     poolFlash: {},
+    deps: defaultDeps(),
   }),
 
   getters: {
@@ -131,9 +202,9 @@ export const useGameStore = defineStore('game', {
       return Object.values(state.players);
     },
     activeTeams(state): Team[] {
-      return TEAM_ORDER.slice(0, state.config.teamCount).map(
-        (id) => state.teams[id] ?? { id, name: TEAM_META[id].name, memberIds: [], score: 0 },
-      );
+      return engine
+        .activeTeamIds(state.config)
+        .map((id) => state.teams[id] ?? engine.makeTeams(4)[id]);
     },
     playersByTeam(state) {
       return (teamId: TeamId): Player[] =>
@@ -142,29 +213,119 @@ export const useGameStore = defineStore('game', {
     localTeamId(state): TeamId | undefined {
       return state.players[state.localPlayerId]?.teamId;
     },
-    /** Live remaining pool for a specific team (seconds or tries). */
+    /** Live remaining pool for a team (seconds or tries). */
     teamRemaining(state) {
-      return (teamId: TeamId): number => {
-        void state.elapsedTick; // dependency so it re-runs each tick
-        const banked = state.teamPools[teamId] ?? 0;
-        if (state.config.mode === 'tries') return banked;
-        if (state.phase !== 'playing' || state.roundStartedAt == null) return banked;
-        const elapsed = Math.floor((Date.now() - state.roundStartedAt) / 1000);
-        return Math.max(0, banked - elapsed);
-      };
+      return (teamId: TeamId): number => engine.teamRemaining(state, teamId, state.nowMs);
     },
-    /** Live remaining pool for the local player's team. */
     remaining(): number {
       const tid = this.localTeamId;
       return tid ? this.teamRemaining(tid) : 0;
     },
-    sortedTeamsByScore(state): Team[] {
-      return Object.values(state.teams).sort((a, b) => b.score - a.score);
+    teamScore(state) {
+      return (teamId: TeamId): number => engine.teamScore(state, teamId);
+    },
+    playerScore(state) {
+      return (playerId: string): number => engine.playerScore(state, playerId);
+    },
+    sortedTeamsByScore(): Team[] {
+      return [...this.activeTeams].sort((a, b) => this.teamScore(b.id) - this.teamScore(a.id));
+    },
+    /** Joined mid-round: watching until the next round deals them a code. */
+    isSpectator(state): boolean {
+      return state.phase === 'playing' && !state.boards[state.localPlayerId];
+    },
+    /** Ms until the round clock starts (pre-round countdown), else 0. */
+    countdownMs(state): number {
+      if (state.phase !== 'playing' || state.roundStartedAt == null) return 0;
+      return Math.max(0, state.roundStartedAt - state.nowMs);
+    },
+    canGuess(): boolean {
+      const b = this.localBoard;
+      return (
+        this.phase === 'playing' &&
+        !!b &&
+        b.status === 'cracking' &&
+        this.countdownMs === 0 &&
+        this.remaining > 0 &&
+        !this.guessInFlight
+      );
+    },
+    lockedValues(): Record<number, number> {
+      return engine.lockedValues(this.localBoard);
     },
   },
 
   actions: {
-    // ---------- Connection / room lifecycle ----------
+    // ---------- Infrastructure ----------
+
+    serverNow(): number {
+      return Date.now() + this.clockOffset;
+    },
+
+    /** Publish without blocking gameplay; retry once on failure. */
+    async send(event: GameEvent): Promise<void> {
+      try {
+        await this.deps.transport.publish(event);
+      } catch {
+        try {
+          await new Promise((r) => setTimeout(r, 400));
+          await this.deps.transport.publish(event);
+        } catch {
+          this.pushNotification({
+            kind: 'info',
+            title: 'CONNECTION HICCUP',
+            message: 'A move may not have reached the others. Reconnecting…',
+            icon: '📡',
+            color: 'red',
+            banner: false,
+          });
+        }
+      }
+    },
+
+    event<T extends GameEvent['type']>(
+      type: T,
+      payload: Extract<GameEvent, { type: T }>['payload'],
+    ): Extract<GameEvent, { type: T }> {
+      return { type, payload, senderId: this.localPlayerId, ts: this.serverNow() } as Extract<
+        GameEvent,
+        { type: T }
+      >;
+    },
+
+    later(fn: () => void, ms: number): void {
+      const rt = this.deps.runtime;
+      const t = setTimeout(() => {
+        rt.timers.delete(t);
+        fn();
+      }, ms);
+      rt.timers.add(t);
+    },
+
+    async syncClock(): Promise<void> {
+      try {
+        const t0 = Date.now();
+        const server = await this.deps.transport.serverTime();
+        const t1 = Date.now();
+        this.clockOffset = Math.round(server - (t0 + t1) / 2);
+      } catch {
+        this.clockOffset = 0;
+      }
+      this.nowMs = this.serverNow();
+    },
+
+    async connect(roomCode: string): Promise<void> {
+      const t = this.deps.transport;
+      const rt = this.deps.runtime;
+      await t.connect(this.localPlayerId, roomCode);
+      rt.unsubs.push(t.onEvent((e) => this.handleEvent(e)));
+      rt.unsubs.push(t.onPresence((action, id) => this.handlePresence(action, id)));
+      rt.unsubs.push(t.onResync(() => void this.requestResync()));
+      await this.syncClock();
+      await t.enterPresence(this.players[this.localPlayerId]);
+    },
+
+    // ---------- Room lifecycle ----------
 
     async hostRoom(playerName: string, config: RoomConfig): Promise<string> {
       this.connecting = true;
@@ -173,9 +334,8 @@ export const useGameStore = defineStore('game', {
         const roomCode = genRoomCode();
         this.localPlayerId = genId();
         this.roomCode = roomCode;
-        this.config = { ...config };
-
-        this.initTeams(config.teamCount);
+        this.config = sanitizeConfig(config);
+        this.teams = engine.makeTeams(this.config.teamCount);
         const player: Player = {
           id: this.localPlayerId,
           name: playerName,
@@ -186,14 +346,15 @@ export const useGameStore = defineStore('game', {
           stats: emptyStats(),
         };
         this.players = { [player.id]: player };
-        this.teams.alpha.memberIds = [player.id];
+        engine.rebuildMembers(this.teams, this.players);
 
         identifyPlayer(player.id, player.name);
         setTag('role', 'host');
         setTag('roomCode', roomCode);
         trackEvent('room_hosted');
 
-        await this.connectAbly(roomCode);
+        await this.connect(roomCode);
+        saveSession({ playerId: player.id, roomCode, name: playerName });
         return roomCode;
       } catch (err) {
         this.error = (err as Error).message;
@@ -203,15 +364,22 @@ export const useGameStore = defineStore('game', {
       }
     },
 
-    async joinRoom(playerName: string, roomCode: string): Promise<void> {
+    /**
+     * Join a room and wait until the host has seated us. Fails with a clear
+     * message instead of leaving the player in an empty lobby forever when
+     * the code is wrong or nobody is hosting.
+     */
+    async joinRoom(
+      playerName: string,
+      roomCode: string,
+      opts: { playerId?: string; timeoutMs?: number } = {},
+    ): Promise<void> {
       this.connecting = true;
       this.error = null;
+      const rt = this.deps.runtime;
       try {
-        this.localPlayerId = genId();
-        this.roomCode = roomCode.toUpperCase();
-
-        // Joiners start unseated on 'alpha'; they pick their real team in the
-        // lobby once they can see how many teams the host actually created.
+        this.localPlayerId = opts.playerId ?? genId();
+        this.roomCode = roomCode.trim().toUpperCase();
         const player: Player = {
           id: this.localPlayerId,
           name: playerName,
@@ -228,100 +396,77 @@ export const useGameStore = defineStore('game', {
         setTag('roomCode', this.roomCode);
         trackEvent('room_joined');
 
-        await this.connectAbly(this.roomCode);
-        await ablyService.enterPresence(player);
-        // Announce ourselves; host replies with full state sync.
-        await this.broadcast({
-          type: 'playerJoined',
-          payload: { player },
-          senderId: this.localPlayerId,
-          ts: Date.now(),
+        await this.connect(this.roomCode);
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const seated = new Promise<void>((resolve, reject) => {
+          rt.joinWaiter = { resolve };
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(`Room ${this.roomCode} not found — check the code, or ask the host to open it.`),
+              ),
+            opts.timeoutMs ?? JOIN_TIMEOUT_MS,
+          );
         });
+        await this.send(this.event('playerJoined', { player }));
+        try {
+          await seated;
+        } finally {
+          if (timer) clearTimeout(timer);
+          rt.joinWaiter = null;
+        }
+        saveSession({ playerId: this.localPlayerId, roomCode: this.roomCode, name: playerName });
       } catch (err) {
         this.error = (err as Error).message;
+        await this.leaveRoom();
         throw err;
       } finally {
         this.connecting = false;
       }
     },
 
-    async connectAbly(roomCode: string): Promise<void> {
-      await ablyService.connect(this.localPlayerId, roomCode);
-      ablyService.onEvent((e) => this.handleEvent(e));
-      ablyService.onPresence((action, member) => {
-        const p = member.data as Player;
-        if (!p?.id) return;
-        if (action === 'leave') {
-          if (this.players[p.id]) this.players[p.id].connected = false;
-        } else if (this.players[p.id]) {
-          this.players[p.id].connected = true;
-        }
-      });
-      if (this.isHost) {
-        await ablyService.enterPresence(this.players[this.localPlayerId]);
+    /** Rejoin the room saved for this tab (after a refresh), if any. */
+    async resumeSession(): Promise<boolean> {
+      const s = loadSession();
+      if (!s || this.roomCode) return false;
+      try {
+        await this.joinRoom(s.name, s.roomCode, { playerId: s.playerId });
+        return true;
+      } catch {
+        clearSession();
+        return false;
       }
     },
 
-    initTeams(count: number): void {
-      const teams: Record<string, Team> = {};
-      TEAM_ORDER.slice(0, count).forEach((id) => {
-        teams[id] = { id, name: TEAM_META[id].name, memberIds: [], score: 0 };
-      });
-      this.teams = teams;
-    },
-
-    broadcast(event: GameEvent): Promise<void> {
-      return ablyService.publish(event);
+    /** Re-announce ourselves so the host re-sends full state. */
+    async requestResync(): Promise<void> {
+      if (this.isHost) return this.syncState();
+      const me = this.players[this.localPlayerId];
+      if (me) await this.send(this.event('playerJoined', { player: { ...me, connected: true } }));
     },
 
     // ---------- Lobby ----------
 
     async updateConfig(config: RoomConfig): Promise<void> {
-      if (!this.isHost) return;
-      this.config = { ...config };
-      this.initTeams(config.teamCount);
-      // Re-seat players who are on now-removed teams.
-      for (const p of Object.values(this.players)) {
-        if (!this.teams[p.teamId]) p.teamId = 'alpha';
-        if (!this.teams[p.teamId].memberIds.includes(p.id)) {
-          this.teams[p.teamId].memberIds.push(p.id);
-        }
-      }
+      if (!this.isHost || this.phase !== 'lobby') return;
+      this.config = sanitizeConfig(config);
+      this.teams = engine.makeTeams(this.config.teamCount);
+      engine.rebuildMembers(this.teams, this.players);
       await this.syncState();
     },
 
     async assignTeam(playerId: string, teamId: TeamId): Promise<void> {
       const player = this.players[playerId];
       if (!player || !this.teams[teamId]) return;
-      // Remove from old team.
-      for (const t of Object.values(this.teams)) {
-        t.memberIds = t.memberIds.filter((id) => id !== playerId);
-      }
+      // Changing teams mid-round would corrupt pools; lobby only.
+      if (this.phase !== 'lobby') return;
+      if (!this.isHost && playerId !== this.localPlayerId) return;
       player.teamId = teamId;
-      this.teams[teamId].memberIds.push(playerId);
-      sound.play('click');
-
-      if (this.isHost) {
-        await this.syncState();
-      } else {
-        await this.broadcast({
-          type: 'teamChanged',
-          payload: { playerId, teamId },
-          senderId: this.localPlayerId,
-          ts: Date.now(),
-        });
-      }
-    },
-
-    /** Host pushes authoritative full state to everyone. */
-    syncState(): Promise<void> {
-      if (!this.isHost) return Promise.resolve();
-      return this.broadcast({
-        type: 'stateSync',
-        payload: { state: this.snapshot() },
-        senderId: this.localPlayerId,
-        ts: Date.now(),
-      });
+      engine.rebuildMembers(this.teams, this.players);
+      this.deps.sound.play('click');
+      if (this.isHost) await this.syncState();
+      else await this.send(this.event('teamChanged', { playerId, teamId }));
     },
 
     snapshot(): GameState {
@@ -334,22 +479,53 @@ export const useGameStore = defineStore('game', {
         teams: this.teams,
         boards: this.boards,
         teamPools: this.teamPools,
+        ledger: this.ledger,
         roundStartedAt: this.roundStartedAt,
         finishOrder: this.finishOrder,
+        roundFolded: this.roundFolded,
       };
     },
 
-    applySnapshot(s: GameState): void {
-      this.roomCode = s.roomCode;
-      this.phase = s.phase;
-      this.config = s.config;
-      this.round = s.round;
-      this.players = s.players;
-      this.teams = s.teams;
-      this.boards = s.boards;
-      this.teamPools = s.teamPools;
-      this.roundStartedAt = s.roundStartedAt;
-      this.finishOrder = s.finishOrder;
+    /** Host pushes authoritative (compact) state to everyone. */
+    async syncState(): Promise<void> {
+      if (!this.isHost) return;
+      await this.send(this.event('stateSync', { state: engine.compactSnapshot(this.snapshot()) }));
+    },
+
+    applyRemoteState(remote: GameState): void {
+      const merged = engine.mergeSnapshot(
+        JSON.parse(JSON.stringify(this.snapshot())) as GameState,
+        remote,
+      );
+      const me = this.players[this.localPlayerId];
+      const seated = !!merged.players[this.localPlayerId];
+      // The host hasn't processed our join yet: keep ourselves around.
+      if (!seated && me) merged.players[this.localPlayerId] = me;
+      engine.rebuildMembers(merged.teams, merged.players);
+
+      const prevRound = this.round;
+      const prevPhase = this.phase;
+      this.roomCode = merged.roomCode;
+      this.phase = merged.phase;
+      this.config = merged.config;
+      this.round = merged.round;
+      this.players = merged.players;
+      this.teams = merged.teams;
+      this.boards = merged.boards;
+      this.teamPools = merged.teamPools;
+      this.ledger = merged.ledger;
+      this.roundStartedAt = merged.roundStartedAt;
+      this.finishOrder = merged.finishOrder;
+      this.roundFolded = merged.roundFolded;
+
+      if (this.phase !== 'playing' || this.round !== prevRound) {
+        this.showBoosterModal = false;
+        this.boosterDeadline = null;
+      }
+      if (this.phase === 'playing' && (prevPhase !== 'playing' || prevRound !== this.round)) {
+        this.deps.sound.play('countdown');
+      }
+      if (seated) this.deps.runtime.joinWaiter?.resolve();
     },
 
     // ---------- Game start & rounds ----------
@@ -357,428 +533,120 @@ export const useGameStore = defineStore('game', {
     async startGame(): Promise<void> {
       if (!this.isHost) return;
       this.round = 1;
-      // Give every active team its own full pool.
-      const initial =
-        this.config.mode === 'time' ? this.config.totalTimeSeconds : this.config.totalTries;
+      const initial = engine.initialPool(this.config);
       const pools: Record<string, number> = {};
-      for (const id of TEAM_ORDER.slice(0, this.config.teamCount)) pools[id] = initial;
+      for (const id of engine.activeTeamIds(this.config)) pools[id] = initial;
       this.teamPools = pools;
+      for (const p of Object.values(this.players)) {
+        p.totalScore = 0;
+        p.stats = emptyStats();
+      }
 
       setTag('mode', this.config.mode);
       setTag('teams', String(this.config.teamCount));
       setTag('rounds', String(this.config.rounds));
-      setTag('hardMode', String(this.config.hardMode));
-      setTag('lockCorrect', String(this.config.lockCorrect));
       trackEvent('game_started');
 
       await this.beginRound();
-      sound.play('countdown');
     },
 
     /**
-     * Bank each team's live remaining pool before (re)starting the clock, so
-     * time-mode leftovers roll over into the next round.
+     * Host deals fresh server codes to every connected player IN PARALLEL
+     * (it used to be one request after another, which made big rooms wait
+     * seconds at every round start), then starts the clock after a short
+     * 3-2-1 countdown.
      */
-    bankTeamPools(): void {
-      if (this.config.mode !== 'time' || this.roundStartedAt == null) return;
-      for (const id of Object.keys(this.teamPools)) {
-        this.teamPools[id] = this.teamRemaining(id as TeamId);
-      }
-    },
-
-    /** Host sets up boards + fresh server codes for everyone, then starts clock. */
     async beginRound(): Promise<void> {
       if (!this.isHost) return;
-      this.bankTeamPools();
-      this.phase = 'playing';
+      const round = this.round;
+      const players = Object.values(this.players).filter((p) => p.connected);
+      try {
+        await Promise.all(
+          players.map((p) =>
+            this.deps.api.createCode({
+              roomCode: this.roomCode,
+              playerId: p.id,
+              codeLength: this.config.codeLength,
+              hardMode: this.config.hardMode,
+              round,
+              lockCorrect: this.config.lockCorrect,
+            }),
+          ),
+        );
+      } catch (err) {
+        this.error = `Couldn't deal codes: ${(err as Error).message}`;
+        throw err;
+      }
+      const boards: Record<string, PlayerBoard> = {};
+      for (const p of players) boards[p.id] = engine.emptyBoard(p.id, this.config.codeLength);
+      this.boards = boards;
+      this.ledger = {};
       this.finishOrder = [];
-      this.boards = {};
-      for (const p of Object.values(this.players)) {
-        this.boards[p.id] = emptyBoard(p.id, this.config.codeLength);
-        await api.createCode({
-          roomCode: this.roomCode,
-          playerId: p.id,
-          codeLength: this.config.codeLength,
-          hardMode: this.config.hardMode,
-          round: this.round,
-          lockCorrect: this.config.lockCorrect,
-        });
-      }
-      this.roundStartedAt = Date.now();
-      await this.broadcast({
-        type: 'gameStarted',
-        payload: { state: this.snapshot() },
-        senderId: this.localPlayerId,
-        ts: Date.now(),
-      });
-    },
-
-    // ---------- Guessing ----------
-
-    async submitGuess(guess: number[]): Promise<GuessResult | null> {
-      const board = this.boards[this.localPlayerId];
-      if (!board || board.status !== 'cracking') return null;
-      if (this.config.mode === 'tries' && this.remaining <= 0) return null;
-
-      // Enforce locked positions can't be changed.
-      sound.play('submit');
-      try {
-        const result = await api.validateGuess({
-          roomCode: this.roomCode,
-          playerId: this.localPlayerId,
-          round: this.round,
-          guess,
-          lockedPositions: board.lockedPositions,
-          attemptNumber: board.attemptsUsed + 1,
-        });
-
-        const prevLockedCount = board.lockedPositions.length;
-        board.history.push(result);
-        board.lockedPositions = result.lockedPositions;
-        board.attemptsUsed += 1;
-
-        // Play the lock-in chime only when a NEW position just locked green.
-        if (this.config.lockCorrect && result.lockedPositions.length > prevLockedCount) {
-          sound.play('lockIn');
-        }
-
-        // Consume a try from the local TEAM's pool (tries mode).
-        if (this.config.mode === 'tries') {
-          const tid = this.localTeamId;
-          if (tid) {
-            this.teamPools[tid] = Math.max(0, (this.teamPools[tid] ?? 0) - 1);
-            await this.broadcastPool(tid);
-          }
-        }
-
-        // Broadcast the guess (feedback only, no secret).
-        await this.broadcast({
-          type: 'guessMade',
-          payload: { playerId: this.localPlayerId, result },
-          senderId: this.localPlayerId,
-          ts: Date.now(),
-        });
-
-        if (result.solved) {
-          await this.handleSolved();
-        } else {
-          sound.play('wrong');
-          if (this.config.mode === 'tries' && this.remaining <= 1) {
-            this.markFailed(this.localPlayerId);
-          }
-        }
-        return result;
-      } catch (err) {
-        this.error = (err as Error).message;
-        return null;
-      }
-    },
-
-    async handleSolved(): Promise<void> {
-      const board = this.boards[this.localPlayerId];
-      if (!board) return;
-      board.status = 'solved';
-      board.solvedAt = Date.now();
-      this.finishOrder.push(this.localPlayerId);
-
-      const rank = this.finishOrder.length;
-      const score = this.computeRoundScore(rank);
-      board.roundScore = score;
-      const player = this.players[this.localPlayerId];
-      if (player) {
-        player.totalScore += score;
-        this.teams[player.teamId].score += score;
-      }
-
-      sound.play('win');
-      this.showBoosterModal = true;
-      trackEvent('code_solved');
-
-      await this.broadcast({
-        type: 'playerSolved',
-        payload: { playerId: this.localPlayerId, roundScore: score, finishRank: rank },
-        senderId: this.localPlayerId,
-        ts: Date.now(),
-      });
-    },
-
-    computeRoundScore(finishRank: number): number {
-      // Faster finishers score more; remaining pool rewards efficiency.
-      const base = 1000;
-      const rankBonus = Math.max(0, 500 - (finishRank - 1) * 150);
-      const efficiency = this.config.mode === 'time' ? this.remaining * 2 : this.remaining * 50;
-      const hintPenalty = (this.boards[this.localPlayerId]?.hintsUsed.length ?? 0) * 100;
-      return Math.max(0, base + rankBonus + efficiency - hintPenalty);
-    },
-
-    markFailed(playerId: string): void {
-      const board = this.boards[playerId];
-      if (board && board.status === 'cracking') {
-        board.status = 'failed';
-        board.roundScore = 0;
-        if (playerId === this.localPlayerId) sound.play('lose');
-      }
-    },
-
-    broadcastPool(teamId: TeamId): Promise<void> {
-      return this.broadcast({
-        type: 'poolUpdated',
-        payload: { pool: this.teamPools[teamId] ?? 0, teamId },
-        senderId: this.localPlayerId,
-        ts: Date.now(),
-      });
-    },
-
-    // ---------- Hints ----------
-
-    async buyHint(): Promise<string | null> {
-      const board = this.boards[this.localPlayerId];
-      const tid = this.localTeamId;
-      if (!board || board.status !== 'cracking' || !tid) return null;
-      if (this.remaining <= this.config.hintCost) {
-        this.error = 'Not enough time/tries for a hint.';
-        return null;
-      }
-      try {
-        const hint = await api.hint({
-          roomCode: this.roomCode,
-          playerId: this.localPlayerId,
-          round: this.round,
-        });
-        board.hintsUsed.push(hint);
-        trackEvent('hint_purchased');
-
-        // Deduct the cost from THIS TEAM's pool only. In time mode we lower the
-        // banked value and re-anchor roundStartedAt so the live countdown stays
-        // continuous while absorbing the penalty.
-        if (this.config.mode === 'time') {
-          const liveRemaining = this.teamRemaining(tid);
-          this.teamPools[tid] = Math.max(0, liveRemaining - this.config.hintCost);
-          // Re-bank all teams against a fresh anchor to keep others' time intact.
-          const now = Date.now();
-          for (const other of Object.keys(this.teamPools)) {
-            if (other !== tid) this.teamPools[other] = this.teamRemaining(other as TeamId);
-          }
-          this.roundStartedAt = now;
-        } else {
-          this.teamPools[tid] = Math.max(0, (this.teamPools[tid] ?? 0) - this.config.hintCost);
-        }
-
-        sound.play('hint');
-        await this.broadcast({
-          type: 'hintPurchased',
-          payload: { playerId: this.localPlayerId, teamId: tid, hint, newPool: this.teamPools[tid] },
-          senderId: this.localPlayerId,
-          ts: Date.now(),
-        });
-        return hint;
-      } catch (err) {
-        this.error = (err as Error).message;
-        return null;
-      }
-    },
-
-    // ---------- Boosters ----------
-
-    async chooseBooster(type: BoosterType, targetPlayerId?: string): Promise<void> {
+      this.roundFolded = false;
+      this.roundStartedAt = this.serverNow() + ROUND_COUNTDOWN_MS;
+      this.phase = 'playing';
       this.showBoosterModal = false;
-      const player = this.players[this.localPlayerId];
-      if (!player) return;
-      const step = this.config.mode === 'time' ? 60 : 2;
-      const myTeam = player.teamId;
-      // Re-anchor time so pool edits apply cleanly to live countdowns.
-      if (this.config.mode === 'time') this.bankTeamPools();
-
-      switch (type) {
-        case 'teamBoost':
-          this.teamPools[myTeam] = (this.teamPools[myTeam] ?? 0) + step;
-          this.flashPool(myTeam, +step);
-          this.pushNotification({
-            kind: 'boost',
-            title: 'TEAM BOOST!',
-            message: `+${step}${this.config.mode === 'time' ? 's' : ' tries'} to your team.`,
-            icon: '⚡',
-            color: 'green',
-            banner: true,
-          });
-          sound.play('boost');
-          break;
-        case 'sabotage':
-          for (const id of Object.keys(this.teamPools)) {
-            if (id !== myTeam) this.teamPools[id] = Math.max(0, (this.teamPools[id] ?? 0) - step);
-          }
-          this.pushNotification({
-            kind: 'sabotage',
-            title: 'SABOTAGE DEPLOYED',
-            message: `−${step}${this.config.mode === 'time' ? 's' : ' tries'} from every enemy team.`,
-            icon: '💣',
-            color: 'red',
-            banner: true,
-          });
-          sound.play('sabotage');
-          break;
-        case 'difficultyUp':
-          sound.play('sabotage');
-          // Update enemy boards' displayed length locally on this client.
-          this.applyResizeToEnemiesLocal(this.localPlayerId, +1);
-          break;
-        case 'mercy':
-          sound.play('boost');
-          this.applyResizeLocal(targetPlayerId ?? this.localPlayerId, -1);
-          break;
-      }
-      if (this.config.mode === 'time') this.roundStartedAt = Date.now();
-
-      trackEvent(`booster_${type}`);
-
-      await this.broadcast({
-        type: 'boosterChosen',
-        payload: { playerId: this.localPlayerId, booster: type, targetPlayerId },
-        senderId: this.localPlayerId,
-        ts: Date.now(),
-      });
-
-      // If this resize affects OUR own code (e.g. Mercy on self), update Redis.
-      await this.resizeOwnCodeIfTargeted(this.localPlayerId, type, targetPlayerId);
-      // Push every team's pool so all clients converge.
-      for (const id of Object.keys(this.teamPools)) {
-        await this.broadcastPool(id as TeamId);
-      }
-      this.maybeAdvanceRound();
-    },
-
-    /**
-     * Update a board's displayed code length locally (clamped). Returns the
-     * new length, or null if no change. Does NOT touch Redis — the Redis
-     * secret is owned and resized by that player's OWN client (see
-     * `resizeOwnCodeIfTargeted`) so the server secret and UI stay in sync.
-     */
-    applyResizeLocal(playerId: string, delta: number): number | null {
-      const board = this.boards[playerId];
-      if (!board) return null;
-      const newLength = Math.max(3, Math.min(8, board.codeLength + delta));
-      if (newLength === board.codeLength) return null;
-      board.codeLength = newLength;
-      // Drop any locked positions that fall outside a shrunken code.
-      board.lockedPositions = board.lockedPositions.filter((p) => p < newLength);
-      return newLength;
-    },
-
-    /** Local display update for all enemy boards (every client runs this). */
-    applyResizeToEnemiesLocal(actingPlayerId: string, delta: number): void {
-      const actor = this.players[actingPlayerId];
-      if (!actor) return;
-      for (const p of Object.values(this.players)) {
-        if (p.teamId !== actor.teamId) this.applyResizeLocal(p.id, delta);
-      }
-    },
-
-    /**
-     * If THIS client's player is affected by a resize booster, regenerate its
-     * own secret code in Redis at the new length. Only the owning client does
-     * this, so the server secret always matches what the player sees.
-     */
-    async resizeOwnCodeIfTargeted(
-      actingPlayerId: string,
-      type: BoosterType,
-      targetPlayerId: string | undefined,
-    ): Promise<void> {
-      const me = this.players[this.localPlayerId];
-      const actor = this.players[actingPlayerId];
-      if (!me || !actor) return;
-
-      let affectsMe = false;
-      if (type === 'difficultyUp') {
-        // Enemies of the actor each gain a digit.
-        affectsMe = me.teamId !== actor.teamId;
-      } else if (type === 'mercy') {
-        // Target (or the actor themselves) loses a digit.
-        affectsMe = (targetPlayerId ?? actingPlayerId) === this.localPlayerId;
-      }
-      if (!affectsMe) return;
-
-      const myBoard = this.boards[this.localPlayerId];
-      if (!myBoard) return;
-      // Local codeLength was already updated by the display pass; mirror it to Redis.
-      await api.resizeCode({
-        roomCode: this.roomCode,
-        playerId: this.localPlayerId,
-        round: this.round,
-        newLength: myBoard.codeLength,
-      });
-    },
-
-    // ---------- Round advancement ----------
-
-    allPlayersDone(): boolean {
-      return Object.values(this.boards).every((b) => b.status !== 'cracking');
-    },
-
-    /**
-     * Fold the just-finished round's per-board data into each player's
-     * cumulative stats. Host-only; runs once per round before boards reset.
-     */
-    foldRoundStats(): void {
-      for (const board of Object.values(this.boards)) {
-        const p = this.players[board.playerId];
-        if (!p) continue;
-        p.stats.totalTries += board.attemptsUsed;
-        p.stats.hintsUsed += board.hintsUsed.length;
-        if (board.solvedAt != null && this.roundStartedAt != null) {
-          p.stats.roundsSolved += 1;
-          p.stats.totalSolveTime += Math.max(
-            0,
-            Math.round((board.solvedAt - this.roundStartedAt) / 1000),
-          );
-        }
-      }
-    },
-
-    maybeAdvanceRound(): void {
-      if (!this.isHost) return;
-      if (!this.allPlayersDone()) return;
-      this.foldRoundStats();
-      if (this.round >= this.config.rounds) {
-        void this.finishGame();
-      } else {
-        this.phase = 'roundTransition';
-        void this.syncState();
-      }
+      this.nowMs = this.serverNow();
+      this.deps.sound.play('countdown');
+      await this.send(this.event('gameStarted', { state: engine.compactSnapshot(this.snapshot()) }));
     },
 
     async nextRound(): Promise<void> {
-      if (!this.isHost) return;
+      if (!this.isHost || this.phase !== 'roundTransition') return;
       this.round += 1;
-      await this.beginRound();
+      try {
+        await this.beginRound();
+      } catch {
+        this.round -= 1;
+      }
+    },
+
+    /** Host: close the round, banking pools and scores exactly once. */
+    async endRound(): Promise<void> {
+      if (!this.isHost || this.phase !== 'playing') return;
+      const now = this.serverNow();
+      this.teamPools = engine.bankPools(this.snapshot(), now);
+      this.ledger = {};
+      engine.foldRound(this);
+      this.roundStartedAt = null;
+      if (this.round >= this.config.rounds) {
+        await this.finishGame();
+      } else {
+        this.phase = 'roundTransition';
+        this.showBoosterModal = false;
+        await this.syncState();
+      }
     },
 
     async finishGame(): Promise<void> {
       this.phase = 'finished';
-      const leaderboard = this.buildLeaderboard();
-      this.leaderboard = leaderboard;
+      this.showBoosterModal = false;
+      this.boosterDeadline = null;
+      this.leaderboard = engine.buildLeaderboard(this);
       trackEvent('game_finished');
-      sound.play(this.winnerIsLocalTeam(leaderboard) ? 'win' : 'lose');
+      this.deps.sound.play(this.winnerIsLocalTeam(this.leaderboard) ? 'victory' : 'defeat');
       if (this.isHost) {
-        await this.broadcast({
-          type: 'gameFinished',
-          payload: { leaderboard, state: this.snapshot() },
-          senderId: this.localPlayerId,
-          ts: Date.now(),
-        });
+        await this.send(
+          this.event('gameFinished', {
+            leaderboard: this.leaderboard,
+            state: engine.compactSnapshot(this.snapshot()),
+          }),
+        );
       }
     },
 
-    /**
-     * Host-only: end the game immediately for everyone, finalizing scores as
-     * they stand. If a round is in progress, its stats are folded in first.
-     */
+    /** Host-only: end the game now for everyone with scores as they stand. */
     async endGameNow(): Promise<void> {
-      if (!this.isHost || this.phase === 'finished') return;
-      // Only fold if a round is actually mid-play (roundTransition already folded).
-      if (this.phase === 'playing') this.foldRoundStats();
+      if (!this.isHost || this.phase === 'finished' || this.phase === 'lobby') return;
+      if (this.phase === 'playing') {
+        this.teamPools = engine.bankPools(this.snapshot(), this.serverNow());
+        this.ledger = {};
+        engine.foldRound(this);
+        this.roundStartedAt = null;
+      }
       this.pushNotification({
         kind: 'info',
-        title: 'GAME ENDED',
+        title: 'GAME OVER',
         message: 'The host ended the game. Final standings are in!',
         icon: '🏁',
         color: 'cyan',
@@ -787,230 +655,590 @@ export const useGameStore = defineStore('game', {
       await this.finishGame();
     },
 
+    /** Host: skip the rest of the current round (e.g. everyone is stuck). */
+    async forceEndRound(): Promise<void> {
+      if (!this.isHost || this.phase !== 'playing') return;
+      for (const b of Object.values(this.boards)) {
+        if (b.status === 'cracking') {
+          b.status = 'failed';
+          b.roundScore = 0;
+        }
+        b.boosterPending = false;
+      }
+      await this.endRound();
+    },
+
     winnerIsLocalTeam(lb: LeaderboardRow[]): boolean {
       const me = this.players[this.localPlayerId];
       return lb.length > 0 && me != null && lb[0].teamId === me.teamId;
     },
 
-    buildLeaderboard(): LeaderboardRow[] {
-      const rows: LeaderboardRow[] = Object.values(this.teams).map((team) => {
-        const members = Object.values(this.players).filter((p) => p.teamId === team.id);
-
-        const playerRows: LeaderboardPlayerRow[] = members
-          .map((m) => ({
-            playerId: m.id,
-            name: m.name,
-            isHost: m.isHost,
-            score: m.totalScore,
-            totalTries: m.stats.totalTries,
-            totalSolveTime: m.stats.totalSolveTime,
-            roundsSolved: m.stats.roundsSolved,
-            hintsUsed: m.stats.hintsUsed,
-          }))
-          .sort((a, b) => b.score - a.score);
-
-        return {
-          teamId: team.id,
-          teamName: team.name,
-          score: team.score,
-          totalTimeConsumed: playerRows.reduce((a, p) => a + p.totalSolveTime, 0),
-          totalTries: playerRows.reduce((a, p) => a + p.totalTries, 0),
-          rank: 0,
-          players: playerRows,
-        };
-      });
-      rows.sort((a, b) => b.score - a.score);
-      rows.forEach((r, i) => (r.rank = i + 1));
-      return rows;
+    /**
+     * Runs after every event and every tick on every client: fails boards
+     * whose team ran dry (same answer everywhere, so nobody waits on a
+     * message that might never come), and lets the host close the round.
+     */
+    evaluateRound(): void {
+      if (this.phase !== 'playing') return;
+      const now = this.serverNow();
+      this.nowMs = now;
+      for (const id of engine.boardsToFail(this.snapshot(), now)) {
+        const b = this.boards[id];
+        b.status = 'failed';
+        b.roundScore = 0;
+        if (id === this.localPlayerId) {
+          b.rev += 1;
+          this.deps.sound.play('lose');
+          this.pushNotification({
+            kind: 'failed',
+            title: this.config.mode === 'time' ? "TIME'S UP!" : 'OUT OF TRIES!',
+            message: 'Your team pool ran dry. Cheer on the others!',
+            icon: '💀',
+            color: 'red',
+            banner: true,
+          });
+          void this.send(this.event('playerFailed', { playerId: id, round: this.round, rev: b.rev }));
+        }
+      }
+      if (this.isHost && engine.isRoundComplete(this.snapshot(), now)) void this.endRound();
     },
 
-    // ---------- Inbound event handling ----------
+    // ---------- Guessing ----------
+
+    async submitGuess(guess: number[]): Promise<GuessResult | null> {
+      if (this.guessInFlight) return null; // double Enter / double click
+      this.nowMs = this.serverNow(); // don't trust a throttled background tick
+      if (!this.canGuess) return null;
+      const me = this.localPlayerId;
+      const round = this.round;
+      this.guessInFlight = true;
+      try {
+        // A booster may be resizing our code right now: wait for it.
+        await this.deps.runtime.resizeChain;
+        let board = this.boards[me];
+        if (!board || board.status !== 'cracking') return null;
+        if (guess.length !== board.codeLength) return null;
+
+        this.deps.sound.play('submit');
+        const result = await this.deps.api.validateGuess({
+          roomCode: this.roomCode,
+          playerId: me,
+          round,
+          guess,
+          lockedPositions: board.lockedPositions,
+          attemptNumber: board.attemptsUsed + 1,
+        });
+
+        // The round may have ended (or a snapshot replaced our board object)
+        // while the request was in flight.
+        board = this.boards[me];
+        if (round !== this.round || this.phase !== 'playing' || !board) return null;
+        if (board.status !== 'cracking') return null;
+
+        const prevLocked = board.lockedPositions.length;
+        board.history.push(result);
+        board.attemptsUsed = Math.max(board.attemptsUsed + 1, result.attemptNumber);
+        board.lockedPositions = result.lockedPositions;
+        board.rev += 1;
+        if (this.config.lockCorrect && result.lockedPositions.length > prevLocked) {
+          this.deps.sound.play('lockIn');
+        }
+
+        let delta: PoolDelta | undefined;
+        if (this.config.mode === 'tries') {
+          delta = engine.makeDelta(this.players[me].teamId, -1, 'guess', me);
+          engine.applyDelta(this.ledger, delta);
+        }
+        void this.send(
+          this.event('guessMade', { playerId: me, round, result, rev: board.rev, delta }),
+        );
+
+        if (result.solved) this.markSolved();
+        else this.deps.sound.play(isNearMiss(result) ? 'close' : 'wrong');
+        this.evaluateRound();
+        return result;
+      } catch (err) {
+        const data = err instanceof ApiRequestError ? err.data : {};
+        const board = this.boards[me];
+        if (data.codeLength && board && round === this.round) {
+          // Our code changed size under us: adopt the real length.
+          engine.applyResize(board, data.codeLength, []);
+          board.rev += 1;
+          this.pushNotification({
+            kind: 'difficultyUp',
+            title: 'CODE CHANGED SIZE',
+            message: `Your code is now ${data.codeLength} digits. Try again!`,
+            icon: '🔀',
+            color: 'magenta',
+            banner: false,
+          });
+          void this.send(
+            this.event('codeResized', {
+              playerId: me,
+              round,
+              codeLength: data.codeLength,
+              changedPositions: [],
+              rev: board.rev,
+            }),
+          );
+        } else {
+          this.error = (err as Error).message;
+          this.pushNotification({
+            kind: 'info',
+            title: 'GUESS NOT SENT',
+            message: (err as Error).message,
+            icon: '⚠️',
+            color: 'red',
+            banner: false,
+          });
+        }
+        return null;
+      } finally {
+        this.guessInFlight = false;
+      }
+    },
+
+    markSolved(): void {
+      const me = this.localPlayerId;
+      const board = this.boards[me];
+      const player = this.players[me];
+      if (!board || !player || board.status !== 'cracking') return;
+      const now = this.serverNow();
+      board.status = 'solved';
+      board.solvedAt = now;
+      board.boosterPending = true;
+      if (!this.finishOrder.includes(me)) this.finishOrder.push(me);
+      board.roundScore = engine.computeRoundScore({
+        finishRank: this.finishOrder.indexOf(me) + 1,
+        remaining: engine.teamRemaining(this, player.teamId, now),
+        mode: this.config.mode,
+        hintsUsed: board.hintsUsed.length,
+      });
+      board.rev += 1;
+      this.showBoosterModal = true;
+      this.boosterDeadline = now + BOOSTER_PICK_SECONDS * 1000;
+      this.deps.sound.play('win');
+      trackEvent('code_solved');
+      void this.send(
+        this.event('playerSolved', {
+          playerId: me,
+          round: this.round,
+          roundScore: board.roundScore,
+          solvedAt: now,
+          rev: board.rev,
+        }),
+      );
+    },
+
+    // ---------- Hints ----------
+
+    async buyHint(): Promise<string | null> {
+      if (this.hintInFlight) return null;
+      const me = this.localPlayerId;
+      const board = this.boards[me];
+      const tid = this.localTeamId;
+      if (!board || board.status !== 'cracking' || !tid || this.phase !== 'playing') return null;
+      this.nowMs = this.serverNow();
+      if (this.remaining <= this.config.hintCost) {
+        this.pushNotification({
+          kind: 'info',
+          title: 'NOT ENOUGH IN THE POOL',
+          message: `A hint costs ${this.config.hintCost}${this.config.mode === 'time' ? 's' : ' tries'}.`,
+          icon: '🪙',
+          color: 'yellow',
+          banner: false,
+        });
+        return null;
+      }
+      const round = this.round;
+      this.hintInFlight = true;
+      try {
+        const hint = await this.deps.api.hint({ roomCode: this.roomCode, playerId: me, round });
+        const b = this.boards[me];
+        if (!b || round !== this.round || this.phase !== 'playing' || b.status !== 'cracking') return null;
+        b.hintsUsed.push(hint);
+        b.rev += 1;
+        const delta = engine.makeDelta(tid, -this.config.hintCost, 'hint', me);
+        engine.applyDelta(this.ledger, delta);
+        this.flashPool(tid, -this.config.hintCost);
+        this.deps.sound.play('hint');
+        trackEvent('hint_purchased');
+        void this.send(
+          this.event('hintPurchased', { playerId: me, round, teamId: tid, hint, delta, rev: b.rev }),
+        );
+        this.evaluateRound();
+        return hint;
+      } catch (err) {
+        this.error = (err as Error).message;
+        return null;
+      } finally {
+        this.hintInFlight = false;
+      }
+    },
+
+    // ---------- Boosters ----------
+
+    async chooseBooster(type: BoosterType, targetPlayerId?: string, auto = false): Promise<void> {
+      const me = this.players[this.localPlayerId];
+      const board = this.boards[this.localPlayerId];
+      if (!this.showBoosterModal || !me || !board || !board.boosterPending) return;
+      this.showBoosterModal = false;
+      this.boosterDeadline = null;
+
+      const deltas = engine.boosterDeltas(type, this.config, me);
+      for (const d of deltas) engine.applyDelta(this.ledger, d);
+      board.boosterPending = false;
+      board.rev += 1;
+
+      const step = BOOST_STEP[this.config.mode];
+      const unit = this.config.mode === 'time' ? 's' : ' tries';
+      switch (type) {
+        case 'teamBoost':
+          this.flashPool(me.teamId, +step);
+          this.pushNotification({
+            kind: 'boost',
+            title: 'TEAM BOOST!',
+            message: `+${step}${unit} to your team.`,
+            icon: '⚡',
+            color: 'green',
+            banner: true,
+          });
+          this.deps.sound.play('powerup');
+          break;
+        case 'sabotage':
+          this.pushNotification({
+            kind: 'sabotage',
+            title: 'SABOTAGE DEPLOYED',
+            message: `−${step}${unit} from every enemy team.`,
+            icon: '💣',
+            color: 'red',
+            banner: true,
+          });
+          this.deps.sound.play('sabotage');
+          break;
+        case 'difficultyUp':
+          this.pushNotification({
+            kind: 'difficultyUp',
+            title: 'CODES SCRAMBLED',
+            message: 'Every enemy code still in play just grew a digit.',
+            icon: '🔥',
+            color: 'magenta',
+            banner: true,
+          });
+          this.deps.sound.play('sabotage');
+          break;
+        case 'mercy':
+          this.deps.sound.play('powerup');
+          break;
+      }
+      trackEvent(`booster_${type}`);
+
+      // Targets are computed BEFORE we broadcast so everyone uses the same
+      // board statuses; our own code may be one of them (Mercy on self).
+      const targets = engine.resizeTargets(this, this.localPlayerId, type, targetPlayerId);
+      await this.send(
+        this.event('boosterChosen', {
+          playerId: this.localPlayerId,
+          round: this.round,
+          booster: type,
+          targetPlayerId,
+          deltas,
+          rev: board.rev,
+          auto,
+        }),
+      );
+      for (const t of targets) if (t.playerId === this.localPlayerId) this.queueResize(t.delta);
+      this.evaluateRound();
+    },
+
+    /**
+     * Resize OUR code on the server, one request at a time. The board only
+     * changes once the server confirms, so the screen and the server can no
+     * longer disagree (the old code changed the screen first; if the request
+     * failed or two raced, every later guess was rejected).
+     */
+    queueResize(delta: number): void {
+      const rt = this.deps.runtime;
+      const me = this.localPlayerId;
+      rt.resizeChain = rt.resizeChain
+        .then(async () => {
+          const round = this.round;
+          const board = this.boards[me];
+          if (!board || board.status !== 'cracking' || this.phase !== 'playing') return;
+          const target = engine.clampCodeLength(board.codeLength + delta);
+          if (target === board.codeLength) return;
+          const res = await this.deps.api.resizeCode({
+            roomCode: this.roomCode,
+            playerId: me,
+            round,
+            newLength: target,
+          });
+          const b = this.boards[me];
+          if (!b || round !== this.round) return;
+          // Older API deployments don't send changedPositions.
+          const changed = res.changedPositions ?? [];
+          engine.applyResize(b, res.codeLength, changed);
+          b.rev += 1;
+          await this.send(
+            this.event('codeResized', {
+              playerId: me,
+              round,
+              codeLength: res.codeLength,
+              changedPositions: changed,
+              rev: b.rev,
+            }),
+          );
+        })
+        .catch((err: Error) => {
+          this.pushNotification({
+            kind: 'info',
+            title: 'RESIZE FAILED',
+            message: `${err.message} Your code keeps its current size.`,
+            icon: '⚠️',
+            color: 'red',
+            banner: false,
+          });
+        });
+    },
+
+    // ---------- Presence & host migration ----------
+
+    handlePresence(action: 'enter' | 'leave', playerId: string): void {
+      const p = this.players[playerId];
+      if (!p) return;
+      if (action === 'enter') {
+        p.connected = true;
+        return;
+      }
+      if (playerId === this.localPlayerId) return;
+      p.connected = false;
+      if (this.phase === 'lobby' && this.isHost) {
+        // Clear lobby ghosts; a refresh re-adds them on rejoin.
+        delete this.players[playerId];
+        engine.rebuildMembers(this.teams, this.players);
+        void this.syncState();
+        return;
+      }
+      if (p.isHost) this.migrateHost();
+      this.evaluateRound();
+    },
+
+    /** Host left: everyone elects the same new host; that player takes over. */
+    migrateHost(): void {
+      const newHost = engine.electHost(this.players);
+      if (!newHost) return;
+      for (const pl of Object.values(this.players)) pl.isHost = pl.id === newHost;
+      if (newHost === this.localPlayerId) {
+        this.pushNotification({
+          kind: 'info',
+          title: "YOU'RE THE HOST NOW",
+          message: 'The host left, so you are running the room.',
+          icon: '👑',
+          color: 'yellow',
+          banner: true,
+        });
+        void this.syncState();
+        this.evaluateRound();
+      }
+    },
+
+    // ---------- Inbound events ----------
 
     handleEvent(e: GameEvent): void {
-      // Ignore our own echoes for most events (already applied locally).
+      if (!e || e.senderId === this.localPlayerId) return; // own echo
+      const roundOk = (r: number) => r === this.round && this.phase === 'playing';
+
       switch (e.type) {
         case 'stateSync':
         case 'gameStarted':
-        case 'roundAdvanced':
-          if (e.senderId !== this.localPlayerId) this.applySnapshot(e.payload.state);
-          if (e.type === 'gameStarted' && e.senderId !== this.localPlayerId) {
-            this.phase = 'playing';
-          }
+          this.applyRemoteState(e.payload.state);
+          break;
+
+        case 'gameFinished':
+          this.applyRemoteState(e.payload.state);
+          this.phase = 'finished';
+          this.leaderboard = e.payload.leaderboard;
+          this.showBoosterModal = false;
+          this.deps.sound.play(this.winnerIsLocalTeam(this.leaderboard) ? 'victory' : 'defeat');
           break;
 
         case 'playerJoined': {
-          const p = e.payload.player;
-          if (p.id !== this.localPlayerId) {
-            this.players[p.id] = p;
-            if (this.teams[p.teamId] && !this.teams[p.teamId].memberIds.includes(p.id)) {
-              this.teams[p.teamId].memberIds.push(p.id);
+          const incoming = e.payload.player;
+          const existing = this.players[incoming.id];
+          if (existing) {
+            existing.connected = true;
+            existing.name = incoming.name;
+            if (existing.isHost && incoming.id !== this.localPlayerId && this.isHost) {
+              // The old host came back after we took over: they rejoin as a player.
+              existing.isHost = false;
             }
+          } else if (this.isHost) {
+            this.players[incoming.id] = {
+              ...incoming,
+              isHost: false,
+              connected: true,
+              teamId: engine.smallestTeam(this.teams, this.players),
+              totalScore: 0,
+              stats: emptyStats(),
+            };
+            engine.rebuildMembers(this.teams, this.players);
           }
-          // Host responds with authoritative snapshot.
           if (this.isHost) void this.syncState();
           break;
         }
 
         case 'playerLeft':
-          if (this.players[e.payload.playerId]) {
-            this.players[e.payload.playerId].connected = false;
-          }
+          this.handlePresence('leave', e.payload.playerId);
           break;
 
         case 'teamChanged':
-          if (e.senderId !== this.localPlayerId && this.isHost) {
+          if (this.isHost && e.payload.playerId === e.senderId) {
             void this.assignTeam(e.payload.playerId, e.payload.teamId);
           }
           break;
 
         case 'configUpdated':
-          if (e.senderId !== this.localPlayerId) this.config = e.payload.config;
-          break;
+          break; // config travels in stateSync
 
-        case 'guessMade':
-          if (e.senderId !== this.localPlayerId) {
-            const b = this.boards[e.payload.playerId];
-            if (b) {
-              b.history.push(e.payload.result);
-              b.lockedPositions = e.payload.result.lockedPositions;
-              b.attemptsUsed += 1;
-            }
+        case 'guessMade': {
+          if (!roundOk(e.payload.round)) break;
+          if (e.payload.delta) engine.applyDelta(this.ledger, e.payload.delta);
+          const b = this.boards[e.payload.playerId];
+          const r = e.payload.result;
+          if (b && r.attemptNumber > b.attemptsUsed) {
+            b.history.push(r);
+            b.attemptsUsed = r.attemptNumber;
+            b.lockedPositions = r.lockedPositions;
+            b.rev = Math.max(b.rev, e.payload.rev);
           }
           break;
+        }
 
-        case 'playerSolved':
-          if (e.senderId !== this.localPlayerId) {
-            const b = this.boards[e.payload.playerId];
-            if (b) {
-              b.status = 'solved';
-              b.roundScore = e.payload.roundScore;
-              b.solvedAt = Date.now();
-            }
-            if (!this.finishOrder.includes(e.payload.playerId)) {
-              this.finishOrder.push(e.payload.playerId);
-            }
-            const p = this.players[e.payload.playerId];
-            if (p) {
-              p.totalScore += e.payload.roundScore;
-              if (this.teams[p.teamId]) this.teams[p.teamId].score += e.payload.roundScore;
-              const me = this.players[this.localPlayerId];
-              const sameTeam = me && p.teamId === me.teamId;
-              this.pushNotification({
-                kind: 'solved',
-                title: sameTeam ? 'TEAMMATE CRACKED IT!' : 'CODE CRACKED',
-                message: `${p.name} solved their code (+${e.payload.roundScore}).`,
-                icon: sameTeam ? '🎉' : '🏁',
-                color: sameTeam ? 'green' : 'yellow',
-                banner: false,
-              });
-            }
+        case 'playerSolved': {
+          if (!roundOk(e.payload.round)) break;
+          const { playerId, roundScore, solvedAt, rev } = e.payload;
+          const b = this.boards[playerId];
+          if (b && b.rev <= rev) {
+            b.status = 'solved';
+            b.roundScore = roundScore;
+            b.solvedAt = solvedAt;
+            b.boosterPending = true;
+            b.rev = rev;
           }
-          if (this.isHost) this.maybeAdvanceRound();
-          break;
-
-        case 'poolUpdated':
-          if (e.senderId !== this.localPlayerId) {
-            const prev = this.teamPools[e.payload.teamId] ?? e.payload.pool;
-            this.teamPools[e.payload.teamId] = e.payload.pool;
-            // Re-anchor time so remote pool edits reflect in live countdown.
-            if (this.config.mode === 'time') this.roundStartedAt = Date.now();
-            // Flash a delta on that team's meter (tries-mode guesses excluded:
-            // -1 drip would be noisy; only flash meaningful jumps).
-            const delta = Math.round(e.payload.pool - prev);
-            if (Math.abs(delta) >= (this.config.mode === 'time' ? 5 : 2)) {
-              this.flashPool(e.payload.teamId, delta);
-            }
+          if (!this.finishOrder.includes(playerId)) this.finishOrder.push(playerId);
+          const p = this.players[playerId];
+          const me = this.players[this.localPlayerId];
+          if (p && me) {
+            const sameTeam = p.teamId === me.teamId;
+            this.deps.sound.play(sameTeam ? 'teamSolved' : 'rivalSolved');
+            this.pushNotification({
+              kind: 'solved',
+              title: sameTeam ? 'TEAMMATE CRACKED IT!' : 'RIVAL CRACKED IT',
+              message: `${p.name} solved their code (+${roundScore}).`,
+              icon: sameTeam ? '🎉' : '🏁',
+              color: sameTeam ? 'green' : 'yellow',
+              banner: false,
+            });
           }
           break;
+        }
 
-        case 'hintPurchased':
-          if (e.senderId !== this.localPlayerId) {
-            this.teamPools[e.payload.teamId] = e.payload.newPool;
-            if (this.config.mode === 'time') this.roundStartedAt = Date.now();
-            // Surface the teammate's hint on their board log.
-            const hb = this.boards[e.payload.playerId];
-            if (hb && !hb.hintsUsed.includes(e.payload.hint)) hb.hintsUsed.push(e.payload.hint);
-            const hp = this.players[e.payload.playerId];
-            const me = this.players[this.localPlayerId];
-            if (hp && me && hp.teamId === me.teamId) {
-              this.flashPool(e.payload.teamId, -this.config.hintCost);
-              this.pushNotification({
-                kind: 'hint',
-                title: 'HINT UNLOCKED',
-                message: `${hp.name}: ${e.payload.hint}`,
-                icon: '🧩',
-                color: 'yellow',
-                banner: false,
-              });
-            }
+        case 'playerFailed': {
+          if (!roundOk(e.payload.round)) break;
+          const b = this.boards[e.payload.playerId];
+          if (b && b.status !== 'solved') {
+            b.status = 'failed';
+            b.roundScore = 0;
+            b.rev = Math.max(b.rev, e.payload.rev);
           }
           break;
+        }
 
-        case 'boosterChosen':
-          if (e.senderId !== this.localPlayerId) {
-            const { playerId: actorId, booster, targetPlayerId } = e.payload;
-            // Mirror the resize's DISPLAY effect on this client's boards.
-            if (booster === 'difficultyUp') {
-              this.applyResizeToEnemiesLocal(actorId, +1);
-            } else if (booster === 'mercy') {
-              this.applyResizeLocal(targetPlayerId ?? actorId, -1);
-            }
-            // If OUR own code was resized, regenerate it in Redis so the
-            // server secret matches our new number of slots.
-            void this.resizeOwnCodeIfTargeted(actorId, booster, targetPlayerId);
-            // Raise an animated notification relative to this client.
-            this.notifyBooster(actorId, booster, targetPlayerId);
+        case 'hintPurchased': {
+          if (!roundOk(e.payload.round)) break;
+          const fresh = engine.applyDelta(this.ledger, e.payload.delta);
+          const hb = this.boards[e.payload.playerId];
+          if (hb) {
+            if (!hb.hintsUsed.includes(e.payload.hint)) hb.hintsUsed.push(e.payload.hint);
+            hb.rev = Math.max(hb.rev, e.payload.rev);
+          }
+          const hp = this.players[e.payload.playerId];
+          const me = this.players[this.localPlayerId];
+          if (fresh && hp && me && hp.teamId === me.teamId) {
+            this.flashPool(e.payload.teamId, e.payload.delta.delta);
+            this.pushNotification({
+              kind: 'hint',
+              title: 'TEAMMATE BOUGHT A HINT',
+              message: `${hp.name} spent ${-e.payload.delta.delta}${this.config.mode === 'time' ? 's' : ' tries'} of your pool.`,
+              icon: '🧩',
+              color: 'yellow',
+              banner: false,
+            });
           }
           break;
+        }
 
-        case 'gameFinished':
-          this.phase = 'finished';
-          this.leaderboard = e.payload.leaderboard;
-          if (e.senderId !== this.localPlayerId) this.applySnapshot(e.payload.state);
+        case 'boosterChosen': {
+          if (!roundOk(e.payload.round)) break;
+          const { playerId: actorId, booster, targetPlayerId, deltas, rev } = e.payload;
+          for (const d of deltas) engine.applyDelta(this.ledger, d);
+          const ab = this.boards[actorId];
+          if (ab) {
+            ab.boosterPending = false;
+            ab.rev = Math.max(ab.rev, rev);
+          }
+          const targets = engine.resizeTargets(this, actorId, booster, targetPlayerId);
+          for (const t of targets) if (t.playerId === this.localPlayerId) this.queueResize(t.delta);
+          this.notifyBooster(actorId, booster, targetPlayerId);
           break;
+        }
+
+        case 'codeResized': {
+          if (!roundOk(e.payload.round)) break;
+          const b = this.boards[e.payload.playerId];
+          if (b && e.payload.rev >= b.rev) {
+            engine.applyResize(b, e.payload.codeLength, e.payload.changedPositions);
+            b.rev = e.payload.rev;
+          }
+          break;
+        }
       }
+      this.evaluateRound();
     },
 
     // ---------- Notifications ----------
 
     pushNotification(n: Omit<GameNotification, 'id' | 'ts'>): void {
-      const note: GameNotification = {
-        ...n,
-        id: Math.random().toString(36).slice(2),
-        ts: Date.now(),
-      };
+      const note: GameNotification = { ...n, id: engine.uid(), ts: Date.now() };
       this.notifications.push(note);
-      // Auto-expire: banners linger a touch longer than toasts.
-      const ttl = note.banner ? 3800 : 2800;
-      window.setTimeout(() => this.dismissNotification(note.id), ttl);
+      // Keep the screen readable when lots happens at once.
+      if (this.notifications.length > 6) this.notifications = this.notifications.slice(-6);
+      this.later(() => this.dismissNotification(note.id), note.banner ? 3200 : 3000);
     },
 
     dismissNotification(id: string): void {
       this.notifications = this.notifications.filter((n) => n.id !== id);
     },
 
-    /** Flash a floating +/- pool delta label on a team's meter. */
     flashPool(teamId: TeamId, delta: number): void {
       if (delta === 0) return;
-      const id = Math.random().toString(36).slice(2);
+      const id = engine.uid();
       this.poolFlash[teamId] = { id, delta, ts: Date.now() };
-      window.setTimeout(() => {
+      this.later(() => {
         if (this.poolFlash[teamId]?.id === id) this.poolFlash[teamId] = undefined;
       }, 1600);
     },
 
-    /**
-     * Derive and raise a notification from a booster, relative to THIS client.
-     * amount = pool step used, in seconds or tries.
-     */
+    /** Raise a notification for someone else's booster, relative to us. */
     notifyBooster(actorId: string, booster: BoosterType, targetPlayerId: string | undefined): void {
       const me = this.players[this.localPlayerId];
       const actor = this.players[actorId];
       if (!me || !actor) return;
       const sameTeam = actor.teamId === me.teamId;
-      const step = this.config.mode === 'time' ? 60 : 2;
+      const step = BOOST_STEP[this.config.mode];
       const unit = this.config.mode === 'time' ? 's' : ' tries';
-      const actorTeam = this.teams[actor.teamId]?.name ?? 'A team';
+      const actorTeam = this.teams[actor.teamId]?.name ?? 'A rival team';
+      const myCracking = this.boards[this.localPlayerId]?.status === 'cracking';
 
       switch (booster) {
         case 'teamBoost':
@@ -1024,7 +1252,7 @@ export const useGameStore = defineStore('game', {
               color: 'green',
               banner: true,
             });
-            sound.play('boost');
+            this.deps.sound.play('powerup');
           }
           break;
         case 'sabotage':
@@ -1038,34 +1266,34 @@ export const useGameStore = defineStore('game', {
               color: 'red',
               banner: true,
             });
-            sound.play('sabotage');
+            this.deps.sound.play('hit');
           }
           break;
         case 'difficultyUp':
-          if (!sameTeam) {
+          if (!sameTeam && myCracking) {
             this.pushNotification({
               kind: 'difficultyUp',
               title: 'CODE SCRAMBLED!',
-              message: `${actorTeam} added a digit to your code. It's longer now!`,
+              message: `${actorTeam} added a digit to your code!`,
               icon: '🔥',
               color: 'magenta',
               banner: true,
             });
-            sound.play('sabotage');
+            this.deps.sound.play('hit');
           }
           break;
         case 'mercy': {
           const target = targetPlayerId ?? actorId;
-          if (target === this.localPlayerId) {
+          if (target === this.localPlayerId && myCracking) {
             this.pushNotification({
               kind: 'mercy',
               title: 'MERCY GRANTED',
-              message: `${actor.name} removed a digit from your code. Easier now!`,
+              message: `${actor.name} removed a digit from your code!`,
               icon: '🕊️',
               color: 'cyan',
               banner: true,
             });
-            sound.play('boost');
+            this.deps.sound.play('powerup');
           }
           break;
         }
@@ -1074,12 +1302,8 @@ export const useGameStore = defineStore('game', {
 
     // ---------- Chat (global channel, available everywhere) ----------
 
-    /**
-     * Connect to the global chat channel. Idempotent — safe to call on app
-     * mount and again after joining a room. Assigns a stable id + fun alias
-     * the first time so pre-join messages have a name.
-     */
     async initChat(): Promise<void> {
+      if (this.chatDisabled) return;
       if (!this.chatId) this.chatId = genId();
       if (!this.chatAlias) this.chatAlias = randomAlias();
       try {
@@ -1091,7 +1315,6 @@ export const useGameStore = defineStore('game', {
       }
     },
 
-    /** The name to show for our chat messages — real name if joined, else alias. */
     chatDisplayName(): string {
       const me = this.players[this.localPlayerId];
       return me?.name || this.chatAlias || 'Anonymous';
@@ -1103,7 +1326,7 @@ export const useGameStore = defineStore('game', {
       if (!this.chatReady) await this.initChat();
       const me = this.players[this.localPlayerId];
       const message: ChatMessage = {
-        id: Math.random().toString(36).slice(2),
+        id: engine.uid(),
         playerId: me?.id || this.chatId,
         playerName: this.chatDisplayName(),
         teamId: me?.teamId,
@@ -1117,7 +1340,6 @@ export const useGameStore = defineStore('game', {
     },
 
     receiveChat(message: ChatMessage): void {
-      // Skip our own echo (we already appended it locally).
       if (message.playerId === (this.players[this.localPlayerId]?.id || this.chatId)) return;
       if (this.chat.some((m) => m.id === message.id)) return;
       this.chat.push(message);
@@ -1129,30 +1351,50 @@ export const useGameStore = defineStore('game', {
       this.unreadChat = 0;
     },
 
+    // ---------- Clock ----------
+
     tick(): void {
-      this.elapsedTick++;
-      if (this.phase !== 'playing' || this.config.mode !== 'time') return;
-      // Fail still-cracking players whose TEAM pool has run out.
-      for (const b of Object.values(this.boards)) {
-        if (b.status !== 'cracking') continue;
-        const p = this.players[b.playerId];
-        if (p && this.teamRemaining(p.teamId) <= 0) this.markFailed(b.playerId);
+      this.nowMs = this.serverNow();
+      if (
+        this.showBoosterModal &&
+        this.boosterDeadline != null &&
+        this.nowMs >= this.boosterDeadline
+      ) {
+        // AFK on the booster screen: auto-pick so the round isn't held up.
+        void this.chooseBooster('teamBoost', undefined, true);
       }
-      if (this.isHost) this.maybeAdvanceRound();
+      this.evaluateRound();
+    },
+
+    async leaveRoom(): Promise<void> {
+      const rt = this.deps.runtime;
+      rt.unsubs.forEach((u) => u());
+      rt.unsubs = [];
+      rt.timers.forEach((t) => clearTimeout(t));
+      rt.timers.clear();
+      rt.resizeChain = Promise.resolve();
+      try {
+        await this.deps.transport.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.roomCode = '';
     },
 
     reset(): void {
-      void ablyService.disconnect();
-      // Keep the global chat connection alive across games; just clear room state.
-      const keepChatId = this.chatId;
-      const keepAlias = this.chatAlias;
-      const keepChat = this.chat;
-      const keepReady = this.chatReady;
+      void this.leaveRoom();
+      clearSession();
+      // Keep injected deps and the global chat across games.
+      const keep = {
+        deps: this.deps,
+        chatId: this.chatId,
+        chatAlias: this.chatAlias,
+        chat: this.chat,
+        chatReady: this.chatReady,
+        chatDisabled: this.chatDisabled,
+      };
       this.$reset();
-      this.chatId = keepChatId;
-      this.chatAlias = keepAlias;
-      this.chat = keepChat;
-      this.chatReady = keepReady;
+      Object.assign(this, keep);
     },
   },
 });

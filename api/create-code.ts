@@ -19,7 +19,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return badRequest(res, 'roomCode, playerId and round are required');
   }
   const len = codeLength ?? 4;
-  if (len < 3 || len > 8) return badRequest(res, 'codeLength must be between 3 and 8');
+  if (!Number.isInteger(len) || len < 3 || len > 8) {
+    return badRequest(res, 'codeLength must be an integer between 3 and 8');
+  }
 
   try {
     const digits = generateCode(len, Boolean(hardMode));

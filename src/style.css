@@ -9,83 +9,203 @@
 html,
 body,
 #app {
-  height: 100%;
+  min-height: 100%;
 }
 
 body {
   margin: 0;
-  background: #05070d;
+  background-color: #130a33;
   background-image:
-    radial-gradient(circle at 20% 20%, rgba(0, 240, 255, 0.08), transparent 40%),
-    radial-gradient(circle at 80% 30%, rgba(255, 0, 229, 0.08), transparent 40%),
-    radial-gradient(circle at 50% 90%, rgba(57, 255, 20, 0.06), transparent 45%);
-  color: #e6f1ff;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+    radial-gradient(ellipse at 15% 0%, rgba(163, 91, 255, 0.35), transparent 55%),
+    radial-gradient(ellipse at 90% 15%, rgba(255, 79, 163, 0.25), transparent 50%),
+    radial-gradient(ellipse at 50% 110%, rgba(46, 230, 255, 0.22), transparent 55%);
+  background-attachment: fixed;
+  color: #ece8ff;
+  font-family: 'Fredoka', system-ui, sans-serif;
   overflow-x: hidden;
-}
-
-/* Subtle animated scanline overlay for terminal vibe */
-body::after {
-  content: '';
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background: repeating-linear-gradient(
-    to bottom,
-    rgba(255, 255, 255, 0.02) 0px,
-    rgba(255, 255, 255, 0.02) 1px,
-    transparent 1px,
-    transparent 3px
-  );
-  z-index: 9999;
-  opacity: 0.4;
+  -webkit-tap-highlight-color: transparent;
 }
 
 @layer components {
-  .neon-text-green {
-    color: #39ff14;
-    text-shadow: 0 0 8px rgba(57, 255, 20, 0.7);
+  /* ---------- Surfaces ---------- */
+  .card {
+    @apply relative rounded-3xl border-2 border-ink-600/70 bg-ink-800 shadow-card;
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0) 40%);
   }
-  .neon-text-cyan {
-    color: #00f0ff;
-    text-shadow: 0 0 8px rgba(0, 240, 255, 0.7);
-  }
-  .neon-text-magenta {
-    color: #ff00e5;
-    text-shadow: 0 0 8px rgba(255, 0, 229, 0.7);
+  .card-inset {
+    @apply rounded-2xl border-2 border-ink-700 bg-ink-900/70;
   }
 
-  .panel {
-    @apply rounded-xl border border-cyber-border bg-cyber-panel/80 backdrop-blur-sm;
-  }
-
+  /* ---------- Chunky 3D buttons ---------- */
   .btn {
-    @apply rounded-lg px-5 py-3 font-bold uppercase tracking-wider transition-all duration-150 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40;
+    @apply relative inline-flex select-none items-center justify-center gap-2 rounded-2xl px-6 py-3 font-display text-lg uppercase tracking-wide transition-[transform,box-shadow,filter] duration-100;
+    box-shadow: 0 6px 0 0 var(--btn-edge, #000), 0 10px 18px -6px rgba(0, 0, 0, 0.6);
+    text-shadow: 0 2px 0 rgba(0, 0, 0, 0.25);
   }
-  .btn-primary {
-    @apply btn bg-neon-cyan/10 text-neon-cyan border border-neon-cyan/60 hover:bg-neon-cyan/20 hover:shadow-neon-cyan;
+  .btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+    transform: translateY(-2px);
+    box-shadow: 0 8px 0 0 var(--btn-edge, #000), 0 14px 22px -6px rgba(0, 0, 0, 0.6);
   }
-  .btn-green {
-    @apply btn bg-neon-green/10 text-neon-green border border-neon-green/60 hover:bg-neon-green/20 hover:shadow-neon-green;
+  .btn:active:not(:disabled) {
+    transform: translateY(5px);
+    box-shadow: 0 1px 0 0 var(--btn-edge, #000), 0 2px 6px -2px rgba(0, 0, 0, 0.6);
   }
-  .btn-magenta {
-    @apply btn bg-neon-magenta/10 text-neon-magenta border border-neon-magenta/60 hover:bg-neon-magenta/20 hover:shadow-neon-magenta;
+  .btn:disabled {
+    @apply cursor-not-allowed opacity-45 saturate-50;
   }
-  .btn-danger {
-    @apply btn bg-neon-red/10 text-neon-red border border-neon-red/60 hover:bg-neon-red/20 hover:shadow-neon-red;
+  .btn:focus-visible {
+    @apply outline-none ring-4 ring-white/60;
+  }
+  .btn-yellow {
+    @apply btn text-ink-950;
+    --btn-edge: #c78a00;
+    background: linear-gradient(180deg, #ffe27a, #ffc21e);
+    text-shadow: none;
+  }
+  .btn-lime {
+    @apply btn text-ink-950;
+    --btn-edge: #2f9e1c;
+    background: linear-gradient(180deg, #b6ff8f, #5ee83a);
+    text-shadow: none;
+  }
+  .btn-pink {
+    @apply btn text-white;
+    --btn-edge: #a8155c;
+    background: linear-gradient(180deg, #ff7cbc, #ff3d96);
+  }
+  .btn-cyan {
+    @apply btn text-ink-950;
+    --btn-edge: #0e8fa8;
+    background: linear-gradient(180deg, #8af3ff, #22d3f0);
+    text-shadow: none;
+  }
+  .btn-red {
+    @apply btn text-white;
+    --btn-edge: #9e1028;
+    background: linear-gradient(180deg, #ff7088, #ff2e4e);
+  }
+  .btn-ghost {
+    @apply btn bg-ink-700 text-ink-100;
+    --btn-edge: #150b3a;
+  }
+  .btn-sm {
+    @apply rounded-xl px-3 py-1.5 text-sm;
+    box-shadow: 0 4px 0 0 var(--btn-edge, #000);
+  }
+  .btn-sm:hover:not(:disabled) {
+    box-shadow: 0 5px 0 0 var(--btn-edge, #000);
+  }
+  .btn-sm:active:not(:disabled) {
+    transform: translateY(3px);
+    box-shadow: 0 1px 0 0 var(--btn-edge, #000);
   }
 
-  .input-cyber {
-    @apply rounded-lg border border-cyber-border bg-cyber-bg/80 px-4 py-3 text-neon-cyan placeholder-cyan-900 outline-none focus:border-neon-cyan focus:shadow-neon-cyan;
+  /* ---------- Inputs ---------- */
+  .input-game {
+    @apply w-full rounded-2xl border-2 border-ink-600 bg-ink-950/70 px-4 py-3 font-body text-lg font-semibold text-white placeholder-ink-400 outline-none transition focus:border-arcade-yellow focus:shadow-glow-yellow;
+  }
+  .label {
+    @apply mb-1.5 block font-display text-sm uppercase tracking-wider text-ink-300;
+  }
+
+  /* ---------- Digit tiles ---------- */
+  .tile {
+    @apply flex items-center justify-center rounded-xl border-2 font-display leading-none;
+    box-shadow: 0 4px 0 0 rgba(0, 0, 0, 0.35);
+  }
+  .tile-idle {
+    @apply border-ink-500 bg-ink-700 text-white;
+  }
+  .tile-correct {
+    @apply border-arcade-lime bg-arcade-green text-ink-950;
+    box-shadow: 0 4px 0 0 #138a4f;
+  }
+  .tile-present {
+    @apply border-arcade-yellow bg-arcade-gold text-ink-950;
+    box-shadow: 0 4px 0 0 #a8700a;
+  }
+  .tile-absent {
+    @apply border-ink-700 bg-ink-900 text-ink-400;
+  }
+
+  /* ---------- Misc ---------- */
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full border-2 border-ink-600 bg-ink-900/80 px-3 py-1 text-xs font-semibold uppercase tracking-wider text-ink-200;
+  }
+  .title-stroke {
+    -webkit-text-stroke: 2px rgba(10, 4, 32, 0.9);
+    paint-order: stroke fill;
+    text-shadow: 0 5px 0 rgba(10, 4, 32, 0.9);
+  }
+  .text-gradient-gold {
+    background: linear-gradient(180deg, #fff3b0 10%, #ffd23f 50%, #ff8a3d 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  /* Gradient text has a transparent fill, so a text-shadow would show
+     through it; use a drop-shadow filter for the 3D edge instead. */
+  .title-stroke.text-gradient-gold {
+    text-shadow: none;
+    filter: drop-shadow(0 5px 0 rgba(10, 4, 32, 0.9));
+  }
+  .shine {
+    @apply pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit];
+  }
+  .shine::after {
+    content: '';
+    @apply absolute inset-y-0 left-0 w-1/3 animate-shine;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+  }
+
+  /* Team color helpers (keys match TEAM_META colors). */
+  .team-cyan {
+    --team: #2ee6ff;
+    --team-dark: #0b7f94;
+  }
+  .team-magenta {
+    --team: #ff4fa3;
+    --team-dark: #a8155c;
+  }
+  .team-yellow {
+    --team: #ffd23f;
+    --team-dark: #b07c00;
+  }
+  .team-green {
+    --team: #7cff4f;
+    --team-dark: #2f9e1c;
+  }
+  .team-text {
+    color: var(--team);
+  }
+  .team-border {
+    border-color: var(--team);
+  }
+  .team-bg {
+    background-color: var(--team);
   }
 }
 
-/* Scrollbars */
+/* Respect players who turn animations off. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 10px;
+  height: 10px;
 }
 ::-webkit-scrollbar-thumb {
-  background: #1e3a5f;
-  border-radius: 4px;
+  background: #3f2894;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
 }
